@@ -1,4 +1,5 @@
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
+import { classifyProbeError } from "@/lib/probeEvidence.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { testProxyUrl } from "@/lib/network/proxyTest";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
@@ -977,7 +978,7 @@ case "llm7": {
 /**
  * Test a single connection by ID, update DB, and return result.
  */
-export async function testSingleConnection(id) {
+export async function testSingleConnection(id, { source = "manual" } = {}) {
   const connection = await getProviderConnectionById(id);
   if (!connection) return { valid: false, error: "Connection not found", latencyMs: 0, testedAt: new Date().toISOString() };
 
@@ -987,10 +988,20 @@ export async function testSingleConnection(id) {
     const proxyResult = await testProxyUrl({ proxyUrl: effectiveProxy.connectionProxyUrl });
     if (!proxyResult.ok) {
       const proxyError = proxyResult.error || `Proxy test failed with status ${proxyResult.status}`;
+      const proxyTestedAt = new Date().toISOString();
       await updateProviderConnection(id, {
         testStatus: "error",
         lastError: proxyError,
-        lastErrorAt: new Date().toISOString(),
+        lastErrorAt: proxyTestedAt,
+        // Fase 2: routable-proof evidence (the proxy path failed before
+        // the upstream could even be reached — a network-class failure)
+        lastTested: proxyTestedAt,
+        lastProbeAt: proxyTestedAt,
+        lastProbeOk: false,
+        lastProbeModel: null,
+        lastProbeErrorClass: "network",
+        lastProbeLatencyMs: 0,
+        lastProbeSource: source,
       });
       return { valid: false, error: proxyError, latencyMs: 0, testedAt: new Date().toISOString() };
     }
@@ -1011,14 +1022,28 @@ export async function testSingleConnection(id) {
   // out of credits. Keep testStatus active; surface the message as lastError so the
   // dashboard can show a warning without marking the connection broken.
   const softWarning = result.valid && (result.warning || result.error);
+  const testedAt = new Date().toISOString();
+  const probeErrorClass = result.valid
+    ? null
+    : classifyProbeError(result.status ?? result.errorCode ?? null, result.error);
   const updateData = {
     testStatus: result.valid ? "active" : "error",
     lastError: result.valid ? (softWarning || null) : result.error,
     lastErrorAt: result.valid
       ? softWarning
-        ? new Date().toISOString()
+        ? testedAt
         : null
-      : new Date().toISOString(),
+      : testedAt,
+    // Fase 2: routable-proof evidence. `lastTested` existed in the schema
+    // for a long time but was never written — this is the stamp that was
+    // missing. A connection is only "proven" with a fresh lastProbeOk.
+    lastTested: testedAt,
+    lastProbeAt: testedAt,
+    lastProbeOk: !!result.valid,
+    lastProbeModel: result.model || result.testedModel || null,
+    lastProbeErrorClass: probeErrorClass,
+    lastProbeLatencyMs: latencyMs,
+    lastProbeSource: source,
   };
 
   if (result.refreshed && result.newTokens) {
@@ -1043,5 +1068,5 @@ export async function testSingleConnection(id) {
 
   await updateProviderConnection(id, updateData);
 
-  return { valid: result.valid, error: result.error, refreshed: !!result.refreshed, latencyMs, testedAt: new Date().toISOString() };
+  return { valid: result.valid, error: result.error, errorClass: probeErrorClass, refreshed: !!result.refreshed, latencyMs, testedAt };
 }

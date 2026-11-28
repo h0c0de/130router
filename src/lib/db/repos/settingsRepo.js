@@ -25,6 +25,10 @@ const DEFAULT_SETTINGS = {
     audioInput: { enabled: true, roundRobin: false, models: [] },
     videoInput: { enabled: false, roundRobin: false, models: [] },
   },
+  // Fase 2: canary probe scheduler (routable-proof evidence feeder).
+  // Disabled by default; when enabled it runs the cheapest built-in
+  // connection test per active connection on this interval.
+  canaryProbe: { enabled: false, intervalMinutes: 360 },
   requireLogin: true,
   requireApiKey: true,
   tunnelDashboardAccess: true,

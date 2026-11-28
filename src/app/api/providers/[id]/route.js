@@ -92,7 +92,8 @@ export async function PUT(request, { params }) {
       testStatus,
       lastError,
       lastErrorAt,
-      providerSpecificData
+      providerSpecificData,
+      customHeaders
     } = body;
 
     const existing = await getProviderConnectionById(id);
@@ -118,6 +119,8 @@ export async function PUT(request, { params }) {
     if (isActive !== undefined) updateData.isActive = isActive;
     if (apiKey && existing.authType === "apikey") updateData.apiKey = apiKey;
     if (testStatus !== undefined) updateData.testStatus = testStatus;
+    // Fase 2: per-connection custom headers (validated in the repo layer)
+    if (customHeaders !== undefined) updateData.customHeaders = customHeaders;
     if (lastError !== undefined) updateData.lastError = lastError;
     if (lastErrorAt !== undefined) updateData.lastErrorAt = lastErrorAt;
 
@@ -163,6 +166,16 @@ export async function PUT(request, { params }) {
 
     return NextResponse.json({ connection: toProviderConnectionResponse(updated) });
   } catch (error) {
+    // Fase 2: identity-guard errors are client errors, not 500s
+    if (error?.code === "PROVIDER_NAME_CONFLICT" || error?.code === "PROVIDER_PREFIX_CONFLICT" || error?.code === "PROVIDER_PREFIX_INVALID") {
+      return NextResponse.json(
+        { error: error.message, code: error.code, existingId: error.existingId, existingName: error.existingName, prefix: error.prefix },
+        { status: 409 }
+      );
+    }
+    if (error?.code === "CUSTOM_HEADERS_INVALID") {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: 400 });
+    }
     console.log("Error updating connection:", error);
     return NextResponse.json({ error: "Failed to update connection" }, { status: 500 });
   }

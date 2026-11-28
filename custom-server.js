@@ -84,6 +84,9 @@ http.createServer = (...args) => {
   const server = origCreate(...rest, wrapped);
   server.once("listening", () => {
     startBackgroundTokenRefreshFromCustomServer();
+    // Fase 2: canary probe scheduler is started from Next context
+    // (instrumentation.js / initializeApp) — NOT from here: this plain-node
+    // module instance cannot resolve the "@/..." imports the probe needs.
   });
   const origEmit = server.emit;
   // JBR 25 sends h2c upgrades that the HTTP/1.1 server would otherwise close.

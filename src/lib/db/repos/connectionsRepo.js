@@ -1,7 +1,13 @@
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
-import { encryptSecretsInObject, decryptSecretsInObject } from "../encryption.js";
+import { encryptSecretsInObject, decryptSecretsInObject, encryptField } from "../encryption.js";
+import {
+  assertConnectionNameAvailable,
+  assertPrefixAvailable,
+  normalizeConnectionNameKey,
+  validateCustomHeaders,
+} from "../connectionGuards.js";
 import { recordConfigAudit } from "../configAudit.js";
 
 const OPTIONAL_FIELDS = [
@@ -10,6 +16,10 @@ const OPTIONAL_FIELDS = [
   "scope", "projectId", "apiKey", "testStatus",
   "lastTested", "lastError", "lastErrorAt", "rateLimitedUntil", "expiresIn", "errorCode",
   "consecutiveUseCount", "idToken", "lastRefreshAt",
+  // Fase 2: per-connection custom headers + routable-proof evidence
+  "customHeaders",
+  "lastProbeAt", "lastProbeOk", "lastProbeModel", "lastProbeErrorClass",
+  "lastProbeLatencyMs", "lastProbeSource",
 ];
 
 const MODEL_LOCK_PREFIX = "modelLock_";
@@ -55,6 +65,19 @@ function rowToConn(row) {
 
 function connToRow(c) {
   const { id, provider, authType, name, email, priority, isActive, createdAt, updatedAt, ...rest } = c;
+  // Fase 2: encrypt EVERY customHeaders value explicitly. The generic
+  // Fase 1 walk only encrypts values whose field name looks secret; a
+  // header value can be a credential under an innocuous name
+  // (e.g. "X-Custom-Auth"), so header values are encrypted by position.
+  // encryptField is idempotent, and decryption is prefix-driven, so
+  // this stays transparent to readers.
+  if (rest.customHeaders && typeof rest.customHeaders === "object" && !Array.isArray(rest.customHeaders)) {
+    const encryptedHeaders = {};
+    for (const [k, v] of Object.entries(rest.customHeaders)) {
+      encryptedHeaders[k] = typeof v === "string" ? encryptField(v) : v;
+    }
+    rest.customHeaders = encryptedHeaders;
+  }
   return {
     id,
     provider,
@@ -139,6 +162,10 @@ function reorderInTx(db, providerId) {
 export async function createProviderConnection(data) {
   const db = await getAdapter();
   const now = new Date().toISOString();
+  // Fase 2: validate per-connection custom headers once, up front.
+  const input = data && data.customHeaders !== undefined && data.customHeaders !== null
+    ? { ...data, customHeaders: validateCustomHeaders(data.customHeaders) }
+    : (data || {});
   let result;
   let auditAction = "create";
 
@@ -148,30 +175,30 @@ export async function createProviderConnection(data) {
     // (O(pool) per key — the other half of the import cost in #4311). The oauth
     // branch below still scans, because its identity rules compare fields
     // inside providerSpecificData and have no single-column equivalent.
-    const isApikey = data.authType === "apikey" && !!data.name;
+    const isApikey = input.authType === "apikey" && !!input.name;
     const all = isApikey
       ? db.all(
           `SELECT * FROM providerConnections WHERE provider = ? AND authType = ? AND name = ?`,
-          [data.provider, "apikey", data.name]
+          [input.provider, "apikey", input.name]
         ).map(rowToConn)
-      : db.all(`SELECT * FROM providerConnections WHERE provider = ?`, [data.provider]).map(rowToConn);
+      : db.all(`SELECT * FROM providerConnections WHERE provider = ?`, [input.provider]).map(rowToConn);
     const poolSize = isApikey
-      ? db.get(`SELECT COUNT(*) AS n FROM providerConnections WHERE provider = ?`, [data.provider])?.n ?? all.length
+      ? db.get(`SELECT COUNT(*) AS n FROM providerConnections WHERE provider = ?`, [input.provider])?.n ?? all.length
       : all.length;
 
     let existing = null;
-    if (data.authType === "oauth" && data.email) {
-      const incomingUsername = data.providerSpecificData?.username;
-      const incomingWs = data.providerSpecificData?.chatgptAccountId;
+    if (input.authType === "oauth" && input.email) {
+      const incomingUsername = input.providerSpecificData?.username;
+      const incomingWs = input.providerSpecificData?.chatgptAccountId;
       existing = all.find(c => {
-        if (c.authType !== "oauth" || c.email !== data.email) return false;
+        if (c.authType !== "oauth" || c.email !== input.email) return false;
 
         // Codex/OpenAI can issue multiple OAuth grants for the same email.
         // Refresh tokens are rotated single-use; collapsing a new login onto an
         // existing bare-email row overwrites the first account's token pair and
         // makes it look "invalid" after adding a second account. Only update an
         // existing Codex row when both rows expose the same ChatGPT account ID.
-        if (data.provider === "codex") {
+        if (input.provider === "codex") {
           const existingWs = c.providerSpecificData?.chatgptAccountId;
           return !!incomingWs && !!existingWs && incomingWs === existingWs;
         }
@@ -193,20 +220,25 @@ export async function createProviderConnection(data) {
         if (incomingUsername || existingUsername) return false;
         return true;
       });
-    } else if (data.authType === "apikey" && data.name) {
-      existing = all.find(c => c.authType === "apikey" && c.name === data.name);
+    } else if (input.authType === "apikey" && input.name) {
+      existing = all.find(c => c.authType === "apikey" && c.name === input.name);
     }
     // access_token: never dedup — user manages duplicates manually
 
     if (existing) {
+      // Fase 2: an identity match may refresh its own row, but it may not
+      // take a name owned by a DIFFERENT connection.
+      if (input.name && normalizeConnectionNameKey(input.name) !== normalizeConnectionNameKey(existing.name)) {
+        assertConnectionNameAvailable(db, input.name, { excludeId: existing.id });
+      }
       // Name collision on an apikey connection used to silently replace the
       // stored apiKey, so a script that reused names ("Key 1", "Key 2", …)
       // destroyed existing pool entries with no 409 and no warning. Callers that
       // genuinely mean "update this one" pass allowOverwrite; everyone else gets
       // a typed error naming the row that would have been replaced. #4311
-      if (data.allowOverwrite === false) {
+      if (input.allowOverwrite === false) {
         const err = new Error(
-          `A connection named "${existing.name}" already exists for provider "${data.provider}". ` +
+          `A connection named "${existing.name}" already exists for provider "${input.provider}". ` +
           `Pass allowOverwrite: true to replace it.`
         );
         err.code = "PROVIDER_NAME_CONFLICT";
@@ -222,36 +254,45 @@ export async function createProviderConnection(data) {
       return;
     }
 
-    let connectionName = data.name || null;
-    if (!connectionName && (data.authType === "oauth" || data.authType === "access_token")) {
-      connectionName = deriveConnectionName(data, data.email || `Account ${poolSize + 1}`);
+    let connectionName = input.name || null;
+    if (!connectionName && (input.authType === "oauth" || input.authType === "access_token")) {
+      connectionName = deriveConnectionName(input, input.email || `Account ${poolSize + 1}`);
     }
-    let connectionPriority = data.priority;
+    // Fase 2: new connection names are globally unique, and an explicit
+    // provider prefix must be well-formed and unique. Pre-existing rows
+    // are grandfathered — these guards only gate new writes.
+    if (connectionName) assertConnectionNameAvailable(db, connectionName, {});
+    const incomingPrefix = input.providerSpecificData?.prefix;
+    if (typeof incomingPrefix === "string" && incomingPrefix.trim().length > 0) {
+      assertPrefixAvailable(db, incomingPrefix, { selfProviderId: input.provider });
+    }
+
+    let connectionPriority = input.priority;
     if (!connectionPriority) {
       // MAX(priority)+1 in SQL rather than a reduce over the loaded pool: the
       // apikey path no longer has the whole pool in memory, and the aggregate
       // is served by the index instead of a row scan. #4311
-      const maxRow = db.get(`SELECT MAX(priority) AS m FROM providerConnections WHERE provider = ?`, [data.provider]);
+      const maxRow = db.get(`SELECT MAX(priority) AS m FROM providerConnections WHERE provider = ?`, [input.provider]);
       connectionPriority = (maxRow?.m || 0) + 1;
     }
 
     const conn = {
       id: uuidv4(),
-      provider: data.provider,
-      authType: data.authType || "oauth",
+      provider: input.provider,
+      authType: input.authType || "oauth",
       name: connectionName,
       priority: connectionPriority,
-      isActive: data.isActive !== undefined ? data.isActive : true,
+      isActive: input.isActive !== undefined ? input.isActive : true,
       createdAt: now,
       updatedAt: now,
     };
     for (const f of OPTIONAL_FIELDS) {
       if (data[f] !== undefined && data[f] !== null) conn[f] = data[f];
     }
-    if (data.providerSpecificData && Object.keys(data.providerSpecificData).length > 0) {
-      conn.providerSpecificData = data.providerSpecificData;
+    if (input.providerSpecificData && Object.keys(input.providerSpecificData).length > 0) {
+      conn.providerSpecificData = input.providerSpecificData;
     }
-    if (data.email !== undefined) conn.email = data.email;
+    if (input.email !== undefined) conn.email = input.email;
 
     upsert(db, conn);
     auditAction = "create";
@@ -268,7 +309,7 @@ export async function createProviderConnection(data) {
       table: "providerConnections",
       rowId: result.id,
       action: auditAction,
-      changedColumns: Object.keys(data || {}).filter((k) => k !== "allowOverwrite"),
+      changedColumns: Object.keys(input || {}).filter((k) => k !== "allowOverwrite"),
     });
   }
   return result;
@@ -277,15 +318,29 @@ export async function createProviderConnection(data) {
 // Critical: OAuth refresh token race — atomic merge inside transaction
 export async function updateProviderConnection(id, data) {
   const db = await getAdapter();
+  // Fase 2: validate per-connection custom headers once, up front.
+  const input = data && data.customHeaders !== undefined && data.customHeaders !== null
+    ? { ...data, customHeaders: validateCustomHeaders(data.customHeaders) }
+    : (data || {});
   let result;
   db.transaction(() => {
     const row = db.get(`SELECT * FROM providerConnections WHERE id = ?`, [id]);
     if (!row) { result = null; return; }
     const existing = rowToConn(row);
-    const normalized = resetHealthStateOnActivation(existing, data);
+    const normalized = resetHealthStateOnActivation(existing, input);
     const merged = { ...existing, ...normalized, updatedAt: new Date().toISOString() };
+    // Fase 2 guards: renames and prefix changes must stay globally unique.
+    if (input.name !== undefined && input.name !== null
+        && normalizeConnectionNameKey(input.name) !== normalizeConnectionNameKey(existing.name)) {
+      assertConnectionNameAvailable(db, input.name, { excludeId: id });
+    }
+    const newPrefix = input.providerSpecificData?.prefix;
+    const oldPrefix = existing.providerSpecificData?.prefix;
+    if (typeof newPrefix === "string" && newPrefix.trim().length > 0 && newPrefix !== oldPrefix) {
+      assertPrefixAvailable(db, newPrefix, { selfConnectionId: id, selfProviderId: existing.provider });
+    }
     upsert(db, merged);
-    if (data.priority !== undefined) reorderInTx(db, existing.provider);
+    if (input.priority !== undefined) reorderInTx(db, existing.provider);
     result = merged;
   });
   if (result) {
@@ -293,7 +348,7 @@ export async function updateProviderConnection(id, data) {
       table: "providerConnections",
       rowId: id,
       action: "update",
-      changedColumns: Object.keys(data || {}),
+      changedColumns: Object.keys(input || {}),
     });
   }
   return result;
@@ -340,6 +395,10 @@ export async function cleanupProviderConnections() {
     "scope", "projectId", "apiKey", "testStatus",
     "lastTested", "lastError", "lastErrorAt", "rateLimitedUntil", "expiresIn",
     "consecutiveUseCount",
+    // Fase 2
+    "customHeaders",
+    "lastProbeAt", "lastProbeOk", "lastProbeModel", "lastProbeErrorClass",
+    "lastProbeLatencyMs", "lastProbeSource",
   ];
   let cleaned = 0;
   db.transaction(() => {

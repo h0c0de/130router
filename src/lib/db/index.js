@@ -1,7 +1,7 @@
 // Public API barrel — all DB functions
 import { getAdapter } from "./driver.js";
 import { stringifyJson, parseJson } from "./helpers/jsonCol.js";
-import { encryptSecretsInObject } from "./encryption.js";
+import { encryptSecretsInObject, encryptField } from "./encryption.js";
 import { recordConfigAudit } from "./configAudit.js";
 import { keyAccessFromColumns, keyAccessToColumns, validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
@@ -125,6 +125,15 @@ export async function importDb(payload) {
 
     for (const c of payload.providerConnections || []) {
       const { id, provider, authType, name, email, priority, isActive, createdAt, updatedAt, ...rest } = c;
+      // Fase 2: keep imported customHeaders values encrypted at rest,
+      // exactly like connToRow does for repo writes.
+      if (rest.customHeaders && typeof rest.customHeaders === "object" && !Array.isArray(rest.customHeaders)) {
+        const encryptedHeaders = {};
+        for (const [k, v] of Object.entries(rest.customHeaders)) {
+          encryptedHeaders[k] = typeof v === "string" ? encryptField(v) : v;
+        }
+        rest.customHeaders = encryptedHeaders;
+      }
       db.run(
         `INSERT OR REPLACE INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, provider, authType || "oauth", name || null, email || null, priority || null, isActive === false ? 0 : 1, stringifyJson(encryptSecretsInObject(rest)), createdAt || new Date().toISOString(), updatedAt || new Date().toISOString()]

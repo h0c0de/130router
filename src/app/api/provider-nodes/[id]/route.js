@@ -75,6 +75,13 @@ export async function PUT(request, { params }) {
 
     return NextResponse.json({ node: updated });
   } catch (error) {
+    // Fase 2: prefix guard errors are client errors, not 500s
+    if (error?.code === "PROVIDER_PREFIX_CONFLICT" || error?.code === "PROVIDER_PREFIX_INVALID") {
+      return NextResponse.json(
+        { error: error.message, code: error.code, prefix: error.prefix },
+        { status: 409 }
+      );
+    }
     console.log("Error updating provider node:", error);
     return NextResponse.json({ error: "Failed to update provider node" }, { status: 500 });
   }

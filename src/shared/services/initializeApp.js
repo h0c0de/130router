@@ -118,6 +118,13 @@ async function runHeavyStartup() {
   import("@/sse/services/backgroundTokenRefresh.js")
     .then(({ startBackgroundTokenRefresh }) => startBackgroundTokenRefresh())
     .catch((e) => console.log("[BackgroundTokenRefresh] scheduler start failed:", e.message));
+
+  // Fase 2: canary probe scheduler. Self-gating (settings.canaryProbe /
+  // CANARY_PROBE_* env; disabled by default) and idempotent — also
+  // started from custom-server.js when that entry is used.
+  import("@/sse/services/canaryProbe.js")
+    .then(({ startCanaryProbe }) => startCanaryProbe())
+    .catch((e) => console.log("[CanaryProbe] scheduler start failed:", e.message));
 }
 
 // Cheap local check: keeps the scheduler module (and its provider graph) unloaded

@@ -98,6 +98,13 @@ export async function POST(request) {
 
     return NextResponse.json({ error: "Invalid provider node type" }, { status: 400 });
   } catch (error) {
+    // Fase 2: prefix guard errors are client errors, not 500s
+    if (error?.code === "PROVIDER_PREFIX_CONFLICT" || error?.code === "PROVIDER_PREFIX_INVALID") {
+      return NextResponse.json(
+        { error: error.message, code: error.code, prefix: error.prefix },
+        { status: 409 }
+      );
+    }
     console.log("Error creating provider node:", error);
     return NextResponse.json({ error: "Failed to create provider node" }, { status: 500 });
   }

@@ -5,6 +5,7 @@ import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import * as log from "../utils/logger.js";
+import { routableProofState, classifyProbeError } from "@/lib/probeEvidence.js";
 
 // Mutex to prevent race conditions during account selection
 let selectionMutex = Promise.resolve();
@@ -84,7 +85,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
 
     // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
-    const availableConnections = connections.filter(c => {
+    let availableConnections = connections.filter(c => {
       if (excludeSet.has(c.id)) return false;
       if (isModelLockActive(c, model)) return false;
       const enabled = c.providerSpecificData?.enabledModels;
@@ -101,6 +102,24 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
       return true;
     });
+
+    // Fase 2 (lapisan-130): routable-proof gate. A connection with FRESH
+    // failed probe evidence (canary/manual test, or a fallback-worthy
+    // traffic failure) is not selected — a dead credential is found by
+    // the probe, not by a user request. Fail-open valve: if EVERY
+    // otherwise-available connection carries failed evidence, keep them
+    // all rather than hard-downing the provider on a possibly wrong
+    // probe; the runtime error machinery below still applies.
+    if (availableConnections.length > 0) {
+      const provenPool = availableConnections.filter(c => routableProofState(c) !== "failed");
+      if (provenPool.length > 0) {
+        const gated = availableConnections.length - provenPool.length;
+        if (gated > 0) log.info("AUTH", `${provider} | routable-proof gate: ${gated} connection(s) with fresh failed evidence skipped`);
+        availableConnections = provenPool;
+      } else {
+        log.warn("AUTH", `${provider} | all ${availableConnections.length} available connection(s) have fresh failed probe evidence — failing open`);
+      }
+    }
 
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
     connections.forEach(c => {
@@ -223,6 +242,8 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         strictProxy: resolvedProxy.strictProxy === true,
       },
       connectionId: connection.id,
+      // Fase 2: per-connection custom headers for the executor layer
+      customHeaders: connection.customHeaders || null,
       // Include current status for optimization check
       testStatus: connection.testStatus,
       lastError: connection.lastError,
@@ -274,13 +295,20 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   const reason = typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error";
   const lockUpdate = buildModelLockUpdate(githubResetAtMs ? null : model, cooldownMs);
 
+  const trafficNow = new Date().toISOString();
   await updateProviderConnection(connectionId, {
     ...lockUpdate,
     testStatus: "unavailable",
     lastError: reason,
     errorCode: status,
-    lastErrorAt: new Date().toISOString(),
-    backoffLevel: newBackoffLevel ?? backoffLevel
+    lastErrorAt: trafficNow,
+    backoffLevel: newBackoffLevel ?? backoffLevel,
+    // Fase 2: a fallback-worthy traffic failure is routable-proof evidence too
+    lastTested: trafficNow,
+    lastProbeAt: trafficNow,
+    lastProbeOk: false,
+    lastProbeErrorClass: classifyProbeError(status, reason),
+    lastProbeSource: "traffic"
   });
 
   const lockKey = Object.keys(lockUpdate)[0];
@@ -332,12 +360,19 @@ export async function clearAccountError(connectionId, currentConnection, model =
 
   // Only reset error state if no active locks remain
   if (remainingActiveLocks.length === 0) {
+    const trafficNow = new Date().toISOString();
     Object.assign(clearObj, {
       testStatus: "active",
       lastError: null,
       errorCode: null,
       lastErrorAt: null,
-      backoffLevel: 0
+      backoffLevel: 0,
+      // Fase 2: a real routed success is the strongest routable proof
+      lastTested: trafficNow,
+      lastProbeAt: trafficNow,
+      lastProbeOk: true,
+      lastProbeErrorClass: null,
+      lastProbeSource: "traffic"
     });
   }
 

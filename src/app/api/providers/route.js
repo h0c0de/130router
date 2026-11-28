@@ -188,6 +188,8 @@ export async function POST(request) {
       // POST with an id is an explicit edit of that connection; without one, a
       // name collision is refused rather than silently overwriting a key. #4311
       allowOverwrite: body.id ? true : (body.allowOverwrite === true || body.overwrite === true),
+      // Fase 2: per-connection custom headers (validated in the repo layer)
+      ...(body.customHeaders !== undefined ? { customHeaders: body.customHeaders } : {}),
     });
 
     return NextResponse.json(
@@ -199,6 +201,19 @@ export async function POST(request) {
       return NextResponse.json(
         { error: error.message, code: error.code, existingId: error.existingId, existingName: error.existingName },
         { status: 409 }
+      );
+    }
+    // Fase 2: prefix collisions/invalid prefixes and bad custom headers
+    if (error?.code === "PROVIDER_PREFIX_CONFLICT" || error?.code === "PROVIDER_PREFIX_INVALID") {
+      return NextResponse.json(
+        { error: error.message, code: error.code, prefix: error.prefix },
+        { status: 409 }
+      );
+    }
+    if (error?.code === "CUSTOM_HEADERS_INVALID") {
+      return NextResponse.json(
+        { error: error.message, code: error.code },
+        { status: 400 }
       );
     }
     console.log("Error creating provider:", error);

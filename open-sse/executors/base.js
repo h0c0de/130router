@@ -4,6 +4,7 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { dbg } from "../utils/debugLog.js";
 import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
+import { sanitizeCustomHeaders } from "../utils/customHeaders.js";
 
 /**
  * BaseExecutor - Base class for provider executors
@@ -131,6 +132,14 @@ export class BaseExecutor {
       const headers = this.buildHeaders(credentials, stream, url, model, transformedBody);
       // User per-provider override wins over registry headers (blocked names filtered at the API)
       if (providerOverrides?.headers) Object.assign(headers, providerOverrides.headers);
+
+      // Fase 2 (lapisan-130): per-CONNECTION custom headers, stored on the
+      // connection and validated at write time. Re-sanitized here as
+      // defense in depth (blocked auth/framing names can never be set
+      // from stored data), then merged last so the connection's explicit
+      // headers win over registry defaults.
+      const customHeaders = sanitizeCustomHeaders(credentials?.customHeaders);
+      if (customHeaders) Object.assign(headers, customHeaders);
 
       if (!retryAttemptsByUrl[urlIndex]) retryAttemptsByUrl[urlIndex] = 0;
 
