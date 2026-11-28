@@ -2,6 +2,13 @@ import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { keyAccessFromColumns, keyAccessToColumns } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
+import { recordConfigAudit } from "../configAudit.js";
+
+// NOTE (Fase 1): apiKeys.key itself is intentionally NOT encrypted at
+// rest — authentication is an exact-match lookup (WHERE key = ?) and the
+// dashboard lists keys. The audit trail below still records every
+// mutation of this table with a fingerprint instead of the key value
+// (see configAudit.js redactedRowRepresentation).
 
 function rowToKey(row) {
   if (!row) return null;
@@ -55,6 +62,12 @@ export async function createApiKey(name, machineId) {
     `INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
     [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt, cols.accessRestricted, cols.accessAllow]
   );
+  recordConfigAudit(db, {
+    table: "apiKeys",
+    rowId: apiKey.id,
+    action: "create",
+    changedColumns: ["key", "name", "machineId", "isActive", "accessRestricted", "accessAllow"],
+  });
   return apiKey;
 }
 
@@ -72,13 +85,25 @@ export async function updateApiKey(id, data) {
     );
     result = rowToKey(db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]));
   });
+  if (result) {
+    recordConfigAudit(db, {
+      table: "apiKeys",
+      rowId: id,
+      action: "update",
+      changedColumns: Object.keys(data || {}),
+    });
+  }
   return result;
 }
 
 export async function deleteApiKey(id) {
   const db = await getAdapter();
   const res = db.run(`DELETE FROM apiKeys WHERE id = ?`, [id]);
-  return (res?.changes ?? 0) > 0;
+  const ok = (res?.changes ?? 0) > 0;
+  if (ok) {
+    recordConfigAudit(db, { table: "apiKeys", rowId: id, action: "delete", changedColumns: [] });
+  }
+  return ok;
 }
 
 export async function validateApiKey(key) {

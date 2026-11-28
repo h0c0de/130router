@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -100,6 +100,26 @@ export const TABLES = {
       updatedAt: "TEXT NOT NULL",
     },
     indexes: ["CREATE INDEX IF NOT EXISTS idx_combo_name ON combos(name)"],
+  },
+  config_audit_log: {
+    // Fase 1 (lapisan-130): one row per configuration mutation, written by
+    // configAudit.js. changed_columns holds field NAMES only and row_hash
+    // is a sha256 over a redacted row representation — no credential
+    // material is ever stored in this table.
+    columns: {
+      id: "INTEGER PRIMARY KEY AUTOINCREMENT",
+      ts: "TEXT NOT NULL",
+      actor: "TEXT",
+      table_name: "TEXT NOT NULL",
+      row_id: "TEXT",
+      action: "TEXT NOT NULL",
+      changed_columns: "TEXT",
+      row_hash: "TEXT",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_cal_ts ON config_audit_log(ts DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_cal_table ON config_audit_log(table_name)",
+    ],
   },
   kv: {
     columns: {

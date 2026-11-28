@@ -1,5 +1,7 @@
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { encryptSecretsInObject, decryptSecretsInObject } from "../encryption.js";
+import { recordConfigAudit } from "../configAudit.js";
 
 const DEFAULT_MITM_ROUTER_BASE = "http://localhost:20128";
 const DEFAULT_HEADROOM_URL = process.env.HEADROOM_URL || "http://localhost:8787";
@@ -72,7 +74,9 @@ const DEFAULT_SETTINGS = {
 async function readRaw() {
   const db = await getAdapter();
   const row = db.get(`SELECT data FROM settings WHERE id = 1`);
-  return row ? parseJson(row.data, {}) : {};
+  // Fase 1: secret-bearing settings fields (e.g. oidcClientSecret) are
+  // stored enc:v1: encrypted inside the data blob — decrypt on read.
+  return row ? decryptSecretsInObject(parseJson(row.data, {})) : {};
 }
 
 // Merge raw settings with defaults; backward-compat for missing keys
@@ -119,10 +123,16 @@ export async function updateSettings(updates) {
     next = { ...current, ...updates };
     db.run(
       `INSERT INTO settings(id, data) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data`,
-      [stringifyJson(next)],
+      [stringifyJson(encryptSecretsInObject(next))],
     );
   });
-  return mergeWithDefaults(next);
+  recordConfigAudit(db, {
+    table: "settings",
+    rowId: 1,
+    action: "update",
+    changedColumns: Object.keys(updates || {}),
+  });
+  return mergeWithDefaults(decryptSecretsInObject(next));
 }
 
 export async function isCloudEnabled() {

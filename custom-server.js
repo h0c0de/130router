@@ -4,6 +4,15 @@ const fs = require("fs");
 const crypto = require("crypto");
 const { pathToFileURL } = require("url");
 
+// Fase 1 (lapisan-130): refuse to start without a storage encryption key.
+// There is no plaintext passthrough mode — see src/lib/db/encryption.js.
+// (The DB layer asserts the same thing on init, for entry points that do
+// not go through this server file.)
+if (!process.env.STORAGE_ENCRYPTION_KEY || process.env.STORAGE_ENCRYPTION_KEY.trim().length < 32) {
+  console.error("[encryption] STORAGE_ENCRYPTION_KEY is missing or too short (>= 32 chars required). Refusing to start. Generate one with: openssl rand -hex 32");
+  process.exit(1);
+}
+
 const origCreate = http.createServer.bind(http);
 
 // Per-process secret proving x-9r-real-ip was stamped below rather than sent by the client.

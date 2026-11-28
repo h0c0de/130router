@@ -6,7 +6,44 @@ import { MIGRATIONS, latestVersion } from "./migrations/index.js";
 import { getMetaSync, setMetaSync } from "./helpers/metaStore.js";
 import { makeBackupDir, backupFile, backupDbLite, pruneOldBackups } from "./backup.js";
 import { getAppVersion } from "./version.js";
-import { stringifyJson } from "./helpers/jsonCol.js";
+import { stringifyJson, parseJson } from "./helpers/jsonCol.js";
+import { assertStorageEncryptionKey, encryptSecretsInObject } from "./encryption.js";
+import { recordConfigSnapshot } from "./configAudit.js";
+
+// ─── Fase 1 (lapisan-130): plaintext credential sweep ──────────────────
+// Encrypts any credential field still stored in plaintext inside
+// providerConnections.data / settings.data. Idempotent (enc:v1: values
+// are left untouched), so it doubles as the one-time migration for
+// pre-Fase-1 databases and as a safety net for rows written by paths
+// that bypass the repos (legacy JSON import, DB import).
+function sweepPlaintextCredentials(adapter) {
+  let connChanged = 0;
+  for (const row of adapter.all(`SELECT id, data FROM providerConnections`)) {
+    const parsed = parseJson(row.data, null);
+    if (!parsed || typeof parsed !== "object") continue;
+    const encrypted = encryptSecretsInObject(parsed);
+    const out = stringifyJson(encrypted);
+    if (out !== row.data) {
+      adapter.run(`UPDATE providerConnections SET data = ? WHERE id = ?`, [out, row.id]);
+      connChanged++;
+    }
+  }
+  let settingsChanged = 0;
+  const srow = adapter.get(`SELECT data FROM settings WHERE id = 1`);
+  if (srow) {
+    const parsed = parseJson(srow.data, null);
+    if (parsed && typeof parsed === "object") {
+      const out = stringifyJson(encryptSecretsInObject(parsed));
+      if (out !== srow.data) {
+        adapter.run(`UPDATE settings SET data = ? WHERE id = 1`, [out]);
+        settingsChanged = 1;
+      }
+    }
+  }
+  if (connChanged || settingsChanged) {
+    console.log(`[DB][migrate] Fase 1 encryption sweep: ${connChanged} connection row(s), ${settingsChanged} settings row(s) encrypted`);
+  }
+}
 
 // Marker file: prevents re-importing legacy JSON when user wipes data.sqlite.
 const MIGRATED_MARKER = path.join(DB_DIR, ".migrated-from-json");
@@ -215,6 +252,9 @@ function importLegacyDetails(adapter, data) {
 // ─── Main entry ──────────────────────────────────────────────────────────
 export async function runMigrationOnce(adapter) {
   if (_migratedAdapters.has(adapter)) return;
+  // Fase 1: refuse to touch the DB at all without a storage encryption
+  // key — no plaintext passthrough mode (see encryption.js).
+  assertStorageEncryptionKey();
   _migratedAdapters.add(adapter);
 
   // Capture freshness BEFORE migrations stamp _meta (otherwise we'd misclassify
@@ -286,6 +326,8 @@ export async function runMigrationOnce(adapter) {
     try { fs.writeFileSync(MIGRATED_MARKER, new Date().toISOString()); } catch {}
     pruneOldBackups();
     console.log(`[DB][migrate] JSON → SQLite in ${Date.now() - t0}ms | legacy JSON kept at DATA_DIR | backup: ${backupDir}`);
+    sweepPlaintextCredentials(adapter);
+    recordConfigSnapshot(adapter);
     return;
   }
 
@@ -294,4 +336,9 @@ export async function runMigrationOnce(adapter) {
   const newVer = getAppVersion();
   const oldVer = getMetaSync(adapter, "appVersion", null);
   if (oldVer !== newVer) setMetaSync(adapter, "appVersion", newVer);
+
+  // Fase 1: encrypt any surviving plaintext credentials, then record the
+  // post-boot configuration snapshot in the audit trail.
+  sweepPlaintextCredentials(adapter);
+  recordConfigSnapshot(adapter);
 }
