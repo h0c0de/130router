@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getComboById, updateCombo, deleteCombo, getComboByName } from "@/lib/localDb";
+import { comboContextWindow } from "@/lib/comboContext.js";
 import { resetComboRotation } from "open-sse/services/combo.js";
 
 // Validate combo name: only a-z, A-Z, 0-9, -, _
@@ -15,7 +16,7 @@ export async function GET(request, { params }) {
       return NextResponse.json({ error: "Combo not found" }, { status: 404 });
     }
     
-    return NextResponse.json(combo);
+    return NextResponse.json(combo && typeof combo === "object" && Array.isArray(combo.models) ? { ...combo, contextWindow: comboContextWindow(combo) } : combo);
   } catch (error) {
     console.log("Error fetching combo:", error);
     return NextResponse.json({ error: "Failed to fetch combo" }, { status: 500 });
@@ -53,7 +54,7 @@ export async function PUT(request, { params }) {
     if (prev?.name) resetComboRotation(prev.name);
     if (combo.name && combo.name !== prev?.name) resetComboRotation(combo.name);
 
-    return NextResponse.json(combo);
+    return NextResponse.json(combo && typeof combo === "object" && Array.isArray(combo.models) ? { ...combo, contextWindow: comboContextWindow(combo) } : combo);
   } catch (error) {
     console.log("Error updating combo:", error);
     return NextResponse.json({ error: "Failed to update combo" }, { status: 500 });

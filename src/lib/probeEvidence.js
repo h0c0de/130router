@@ -33,8 +33,16 @@ const NETWORK_RE = /(fetch failed|network|enotfound|econnrefused|econnreset|etim
 // Classify a probe failure into a short bucket. `status` may be null —
 // most built-in test paths only surface a message, so well-known message
 // shapes (including an embedded "returned <status>") are matched too.
+const UNTESTABLE_RE = /(provider test not supported|test not supported for|testing not supported)/i;
+
 export function classifyProbeError(status, message) {
   const msg = typeof message === "string" ? message : "";
+  // Fase 4: the built-in tester cannot exercise some provider types at
+  // all ("Provider test not supported" — the 4 GLM node connections the
+  // Fase 2 canary bucketed as "unknown"). That is a limitation of the
+  // tester, not a failure of the connection: its own class, and
+  // routableProofState below never treats it as failed evidence.
+  if (UNTESTABLE_RE.test(msg)) return "untestable";
   let code = typeof status === "number" ? status : null;
   if (code === null && msg) {
     const m = msg.match(/\b([1-5]\d\d)\b/);
@@ -69,6 +77,7 @@ export function routableProofState(conn, nowMs = Date.now()) {
   if (!ev || !ev.at) return "unknown";
   const atMs = new Date(ev.at).getTime();
   if (!Number.isFinite(atMs) || nowMs - atMs > PROBE_EVIDENCE_TTL_MS) return "unknown";
+  if (!ev.ok && ev.errorClass === "untestable") return "unknown";
   return ev.ok ? "proven" : "failed";
 }
 

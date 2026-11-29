@@ -27,7 +27,9 @@ import { updateProviderCredentials, checkAndRefreshToken } from "../services/tok
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
-import { runWithRoutingContext, newRoutingContext, noteRoutingRequest, noteRoutingAttempt, noteRoutingSelected } from "@/lib/routingContext.js";
+import { runWithRoutingContext, newRoutingContext, noteRoutingRequest, noteRoutingAttempt, noteRoutingSelected, getRoutingContext } from "@/lib/routingContext.js";
+import { classifyFailure } from "@/lib/failureClass.js";
+import { extractClientSessionId, affinityKey, getAffinityPin, setAffinityPin, clearAffinityPin, sessionHash } from "@/lib/sessionAffinity.js";
 import { checkKeyQuota, acquireConcurrency, releaseConcurrencyByRequest, quotaDeniedResponse } from "../services/quota.js";
 import { recordRejectedDecision } from "@/lib/db/repos/ledgerRepo.js";
 
@@ -36,7 +38,13 @@ import { recordRejectedDecision } from "@/lib/db/repos/ledgerRepo.js";
 function trackAttempt(fn) {
   return async (b, m, ...rest) => {
     const result = await fn(b, m, ...rest);
-    noteRoutingAttempt({ target: m, outcome: result?.ok ? "success" : "error", status: result?.status ?? null });
+    noteRoutingAttempt({
+      target: m,
+      outcome: result?.ok ? "success" : "error",
+      status: result?.status ?? null,
+      // Fase 4: every attempt carries its failure class into the decision
+      errorClass: result?.ok ? null : classifyFailure({ status: result?.status ?? null, errorText: result?.error ?? null }).class,
+    });
     return result;
   };
 }
@@ -93,6 +101,11 @@ async function handleChatImpl(request, clientRawRequest = null, routingCtx = nul
 
   const session = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
   const sessionId = session?.sessionId || null;
+  // Fase 4 (13b): connection-level affinity keys off the CLIENT-DECLARED
+  // session marker only (header/body) — never the derived fallbacks
+  // above, which can change per request and would pin nothing real.
+  const clientSessionId = extractClientSessionId(clientRawRequest?.headers, body);
+  if (clientSessionId) noteRoutingRequest({ clientSessionId });
 
   // Request summary is emitted as the unified "▶" line in chatCore (has fmt/thinking/account)
 
@@ -227,6 +240,15 @@ async function handleChatImpl(request, clientRawRequest = null, routingCtx = nul
     });
   }
 
+  // Fase 4 (11): Combos-Only mode — the endpoint serves combo models
+  // only; a raw provider/model target is rejected with a clear error.
+  // Default off (settings.combosOnly); combo members still reach
+  // handleSingleModelChat below this gate, so combos keep working.
+  if (settings.combosOnly) {
+    log.warn("CHAT", `Combos-Only: raw model "${modelStr}" rejected`);
+    return errorResponse(HTTP_STATUS.FORBIDDEN, `Combos-Only mode is on: only combo models are served; "${modelStr}" is not a combo`);
+  }
+
   // Single model request — may still switch to a capacity-adapter model if the
   // target lacks a capability the request needs (e.g. no vision, request has an image).
   const soloAugmented = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter([modelStr], requiredCapabilities, settings), [modelStr]);
@@ -328,6 +350,21 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   const { provider, model } = modelInfo;
   noteRoutingRequest({ candidates: [`${provider}/${model}`] });
 
+  // Fase 4 (13b): session affinity — if this session already has a pin
+  // for this target, prefer that connection (every selection gate still
+  // applies; the pin is a preference, not a bypass). The pin is dropped
+  // the moment the pinned connection fails, and refreshed on success.
+  const routingCtxNow = getRoutingContext();
+  const affKey = affinityKey(routingCtxNow?.apiKeyId, `${provider}/${model}`, routingCtxNow?.clientSessionId || null);
+  let pinnedConnectionId = affKey ? getAffinityPin(affKey) : null;
+  if (pinnedConnectionId) {
+    noteRoutingRequest({
+      affinityConnectionId: pinnedConnectionId,
+      affinitySessionHash: sessionHash(routingCtxNow?.clientSessionId),
+      affinityPinned: true,
+    });
+  }
+
   // Routing shown in the unified "▶" line (client model → provider/model)
 
   // Extract userAgent from request
@@ -340,7 +377,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastHeaders = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, preferredConnectionId: pinnedConnectionId || undefined });
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -421,11 +458,32 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     });
 
     if (result.success) {
+      if (affKey) {
+        setAffinityPin(affKey, credentials.connectionId);
+        noteRoutingRequest({ affinityConnectionId: credentials.connectionId, affinitySessionHash: sessionHash(routingCtxNow?.clientSessionId) });
+      }
       noteRoutingSelected({ provider, model, connectionId: credentials.connectionId });
       noteRoutingAttempt({ target: `${provider}/${model}`, provider, model, connectionId: credentials.connectionId, connectionName: credentials.connectionName, outcome: "success" });
       return result.response;
     }
-    noteRoutingAttempt({ target: `${provider}/${model}`, provider, model, connectionId: credentials.connectionId, connectionName: credentials.connectionName, outcome: "error", status: result.status ?? null });
+    // Fase 4 (9): classify the failure ONCE here — the class is recorded
+    // on the attempt (→ routingDecisions) and decides whether failing
+    // over is even sensible. Request-scoped client errors (class
+    // "client") are handed back as-is: another account would fail the
+    // same way, and cooling a healthy credential helps no one.
+    //
+    // First-byte rule: failover is only ever decided HERE, on an error
+    // result from handleChatCore — i.e. before any response bytes are
+    // committed to the client. A stream that dies after its first byte
+    // lives inside result.response on the success path above and never
+    // re-enters this loop, so a second provider can never append a
+    // duplicate answer to a half-delivered stream.
+    const failure = classifyFailure({ status: result.status, errorText: result.error, provider });
+    noteRoutingAttempt({ target: `${provider}/${model}`, provider, model, connectionId: credentials.connectionId, connectionName: credentials.connectionName, outcome: "error", status: result.status ?? null, errorClass: failure.class });
+    if (pinnedConnectionId && credentials.connectionId === pinnedConnectionId) {
+      clearAffinityPin(affKey);
+      pinnedConnectionId = null;
+    }
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
@@ -444,7 +502,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       ? true
       : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
 
-    if (shouldFallback) {
+    if (shouldFallback && failure.fallback) {
       log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
       excludeConnectionIds.add(credentials.connectionId);
       lastError = result.error;

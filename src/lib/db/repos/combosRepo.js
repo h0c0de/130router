@@ -10,6 +10,8 @@ function rowToCombo(row) {
     name: row.name,
     kind: row.kind,
     models: parseJson(row.models, []),
+    contextWindowMode: row.contextWindowMode || "min",
+    contextWindowCustom: Number.isFinite(row.contextWindowCustom) ? row.contextWindowCustom : null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -41,18 +43,20 @@ export async function createCombo(data) {
     name: data.name,
     kind: data.kind || null,
     models: data.models || [],
+    contextWindowMode: ["min", "max", "custom"].includes(data.contextWindowMode) ? data.contextWindowMode : "min",
+    contextWindowCustom: Number.isFinite(data.contextWindowCustom) && data.contextWindowCustom > 0 ? Math.floor(data.contextWindowCustom) : null,
     createdAt: now,
     updatedAt: now,
   };
   db.run(
-    `INSERT INTO combos(id, name, kind, models, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?)`,
-    [combo.id, combo.name, combo.kind, stringifyJson(combo.models), combo.createdAt, combo.updatedAt]
+    `INSERT INTO combos(id, name, kind, models, contextWindowMode, contextWindowCustom, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+    [combo.id, combo.name, combo.kind, stringifyJson(combo.models), combo.contextWindowMode, combo.contextWindowCustom, combo.createdAt, combo.updatedAt]
   );
   recordConfigAudit(db, {
     table: "combos",
     rowId: combo.id,
     action: "create",
-    changedColumns: ["name", "kind", "models"],
+    changedColumns: ["name", "kind", "models", "contextWindowMode", "contextWindowCustom"],
   });
   return combo;
 }
@@ -64,9 +68,11 @@ export async function updateCombo(id, data) {
     const row = db.get(`SELECT * FROM combos WHERE id = ?`, [id]);
     if (!row) return;
     const merged = { ...rowToCombo(row), ...data, updatedAt: new Date().toISOString() };
+    if (merged.contextWindowMode !== undefined && !["min", "max", "custom"].includes(merged.contextWindowMode)) merged.contextWindowMode = "min";
+    if (merged.contextWindowCustom !== undefined && !(Number.isFinite(merged.contextWindowCustom) && merged.contextWindowCustom > 0)) merged.contextWindowCustom = null;
     db.run(
-      `UPDATE combos SET name = ?, kind = ?, models = ?, updatedAt = ? WHERE id = ?`,
-      [merged.name, merged.kind, stringifyJson(merged.models || []), merged.updatedAt, id]
+      `UPDATE combos SET name = ?, kind = ?, models = ?, contextWindowMode = ?, contextWindowCustom = ?, updatedAt = ? WHERE id = ?`,
+      [merged.name, merged.kind, stringifyJson(merged.models || []), merged.contextWindowMode || "min", merged.contextWindowCustom ?? null, merged.updatedAt, id]
     );
     result = merged;
   });

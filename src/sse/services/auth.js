@@ -5,8 +5,11 @@ import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import * as log from "../utils/logger.js";
-import { routableProofState, classifyProbeError } from "@/lib/probeEvidence.js";
+import { routableProofState } from "@/lib/probeEvidence.js";
 import { noteRoutingSkip } from "@/lib/routingContext.js";
+import { classifyFailure } from "@/lib/failureClass.js";
+import { getBreakerConfig, breakerGate, claimHalfOpen, releaseHalfOpen, breakerFailurePatch, breakerSuccessPatch } from "@/lib/circuitBreaker.js";
+import { getTierConfig, effectiveTier, TIER_RANK, tierFailurePatch, tierSuccessPatch } from "@/lib/healthTier.js";
 
 // Mutex to prevent race conditions during account selection
 let selectionMutex = Promise.resolve();
@@ -126,6 +129,53 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
     }
 
+    // Fase 4: circuit-breaker gate + health-tier ordering.
+    // Breaker: a connection whose breaker is open (cooldown not yet
+    // elapsed) is skipped; one whose cooldown HAS elapsed is a
+    // half-open candidate and may be claimed for a single probe
+    // attempt at selection time. Tiers: cooldown-tier connections are
+    // excluded, then the pool is ordered clean-before-suspect (stable
+    // sort — the existing priority order survives inside each tier).
+    // Both gates share the probe gate's fail-open philosophy: if a
+    // gate would empty the pool, the pool is kept and the skip is
+    // recorded as a fail-open instead.
+    if (availableConnections.length > 0) {
+      const gateSettings = await getSettings();
+      const breakerCfg = getBreakerConfig(gateSettings);
+      const tierCfg = getTierConfig(gateSettings);
+      const kept = [];
+      let skippedOpen = 0;
+      for (const c of availableConnections) {
+        const verdict = breakerGate(c, Date.now(), breakerCfg);
+        if (verdict === "skip") { skippedOpen++; continue; }
+        if (verdict === "half-open") c.__halfOpen = true;
+        kept.push(c);
+      }
+      if (skippedOpen > 0) {
+        noteRoutingSkip({ reason: "circuit-open", provider, count: skippedOpen });
+        // No fail-open valve here (unlike the probe gate): breaker
+        // state is first-party evidence this process counted itself
+        // seconds ago, and failing open on an open breaker would make
+        // the breaker decorative for single-connection providers —
+        // exactly the case it exists for. An emptied pool flows into
+        // the normal all-unavailable handling below.
+        availableConnections = kept;
+      }
+      const notCooling = availableConnections.filter(c => effectiveTier(c, Date.now(), tierCfg) !== "cooldown");
+      if (notCooling.length > 0) {
+        if (notCooling.length < availableConnections.length) {
+          noteRoutingSkip({ reason: "tier-cooldown", provider, count: availableConnections.length - notCooling.length });
+        }
+        availableConnections = notCooling;
+      } else if (availableConnections.length > 0) {
+        noteRoutingSkip({ reason: "tier-fail-open", provider, count: availableConnections.length });
+      }
+      const nowForTier = Date.now();
+      availableConnections = [...availableConnections].sort(
+        (a, b) => (TIER_RANK[effectiveTier(a, nowForTier, tierCfg)] ?? 0) - (TIER_RANK[effectiveTier(b, nowForTier, tierCfg)] ?? 0)
+      );
+    }
+
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
     connections.forEach(c => {
       const excluded = excludeSet.has(c.id);
@@ -181,9 +231,16 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       // skip strategy
     } else if (strategy === "round-robin") {
       const stickyLimit = providerOverride.stickyRoundRobinLimit || settings.stickyRoundRobinLimit || 3;
+      // Fase 4: round-robin spreads (LRU) only within the best health
+      // tier present — suspect accounts are not rotated into while a
+      // clean one exists.
+      const tierCfgRR = getTierConfig(settings);
+      const nowRR = Date.now();
+      const bestRank = Math.min(...availableConnections.map(c => TIER_RANK[effectiveTier(c, nowRR, tierCfgRR)] ?? 0));
+      const rrPool = availableConnections.filter(c => (TIER_RANK[effectiveTier(c, nowRR, tierCfgRR)] ?? 0) === bestRank);
 
       // Sort by lastUsed (most recent first) to find current candidate
-      const byRecency = [...availableConnections].sort((a, b) => {
+      const byRecency = [...rrPool].sort((a, b) => {
         if (!a.lastUsedAt && !b.lastUsedAt) return (a.priority || 999) - (b.priority || 999);
         if (!a.lastUsedAt) return 1;
         if (!b.lastUsedAt) return -1;
@@ -203,7 +260,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         });
       } else {
         // Pick the least recently used (excluding current if possible)
-        const sortedByOldest = [...availableConnections].sort((a, b) => {
+        const sortedByOldest = [...rrPool].sort((a, b) => {
           if (!a.lastUsedAt && !b.lastUsedAt) return (a.priority || 999) - (b.priority || 999);
           if (!a.lastUsedAt) return -1;
           if (!b.lastUsedAt) return 1;
@@ -222,6 +279,10 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       // Default: fill-first (already sorted by priority in getProviderConnections)
       connection = availableConnections[0];
     }
+
+    // Fase 4: a half-open candidate selected for its single probe
+    // attempt is claimed so parallel requests keep skipping it.
+    if (connection?.__halfOpen) claimHalfOpen(connection.id);
 
     const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
 
@@ -295,7 +356,29 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   } else {
     ({ shouldFallback, cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel, resolveProviderId(provider)));
   }
-  if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
+  // Fase 4: ONE failure classifier (src/lib/failureClass.js) feeds the
+  // probe-evidence stamp, the circuit breaker and the health tiers.
+  // Only classes that say something about the connection itself count
+  // toward breaker/tier degradation — request-scoped client errors and
+  // untestable providers never do.
+  const failure = classifyFailure({ status, errorText, provider });
+  const gateSettings = await getSettings().catch(() => null);
+  const degradation = failure.counts && conn
+    ? {
+        ...breakerFailurePatch(conn, Date.now(), getBreakerConfig(gateSettings)),
+        ...tierFailurePatch(conn, Date.now(), getTierConfig(gateSettings)),
+      }
+    : {};
+  releaseHalfOpen(connectionId);
+
+  if (!shouldFallback) {
+    // No lock is written on this path (upstream behaviour), but a
+    // counted failure still degrades breaker/tier state.
+    if (Object.keys(degradation).length > 0) {
+      await updateProviderConnection(connectionId, degradation).catch(() => {});
+    }
+    return { shouldFallback: false, cooldownMs: 0 };
+  }
 
   const reason = typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error";
   const lockUpdate = buildModelLockUpdate(githubResetAtMs ? null : model, cooldownMs);
@@ -303,6 +386,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   const trafficNow = new Date().toISOString();
   await updateProviderConnection(connectionId, {
     ...lockUpdate,
+    ...degradation,
     testStatus: "unavailable",
     lastError: reason,
     errorCode: status,
@@ -312,7 +396,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     lastTested: trafficNow,
     lastProbeAt: trafficNow,
     lastProbeOk: false,
-    lastProbeErrorClass: classifyProbeError(status, reason),
+    lastProbeErrorClass: failure.class,
     lastProbeSource: "traffic"
   });
 
@@ -340,9 +424,14 @@ export async function clearAccountError(connectionId, currentConnection, model =
   if (!connectionId || connectionId === "noauth") return;
   const conn = currentConnection._connection || currentConnection;
   const now = Date.now();
+  releaseHalfOpen(connectionId);
+  // Fase 4: a real success also proves the connection for breaker/tier
+  // purposes — either may hold state with no modelLock/testStatus left.
+  const needsHealthReset = (conn.breakerFailures || 0) > 0 || conn.breakerState === "open"
+    || (conn.healthTier && conn.healthTier !== "clean");
   const allLockKeys = Object.keys(conn).filter(k => k.startsWith("modelLock_"));
 
-  if (!conn.testStatus && !conn.lastError && allLockKeys.length === 0) return;
+  if (!conn.testStatus && !conn.lastError && allLockKeys.length === 0 && !needsHealthReset) return;
 
   // Keys to clear: current model's lock + all expired locks
   const keysToClear = allLockKeys.filter(k => {
@@ -352,7 +441,7 @@ export async function clearAccountError(connectionId, currentConnection, model =
     return expiry && new Date(expiry).getTime() <= now;   // expired
   });
 
-  if (keysToClear.length === 0 && conn.testStatus !== "unavailable" && !conn.lastError) return;
+  if (keysToClear.length === 0 && conn.testStatus !== "unavailable" && !conn.lastError && !needsHealthReset) return;
 
   // Check if any active locks remain after clearing
   const remainingActiveLocks = allLockKeys.filter(k => {
@@ -362,6 +451,12 @@ export async function clearAccountError(connectionId, currentConnection, model =
   });
 
   const clearObj = Object.fromEntries(keysToClear.map(k => [k, null]));
+
+  // Fase 4: breaker/tier reset rides along with any clear write — a
+  // success is a success even when another model stays locked.
+  if (needsHealthReset) {
+    Object.assign(clearObj, { ...breakerSuccessPatch(), ...tierSuccessPatch() });
+  }
 
   // Only reset error state if no active locks remain
   if (remainingActiveLocks.length === 0) {

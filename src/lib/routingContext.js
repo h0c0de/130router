@@ -33,6 +33,10 @@ export function newRoutingContext(init = {}) {
     attempts: [],
     skipped: [],
     affinityModel: null,
+    clientSessionId: null,
+    affinityConnectionId: null,
+    affinitySessionHash: null,
+    affinityPinned: false,
     selectedProvider: null,
     selectedModel: null,
     selectedConnectionId: null,
@@ -81,6 +85,7 @@ export function noteRoutingAttempt(attempt) {
       connectionName: attempt.connectionName || null,
       outcome: attempt.outcome || "error",
       status: attempt.status ?? null,
+      errorClass: attempt.errorClass ?? null,
     });
   });
 }
@@ -120,6 +125,12 @@ export function buildRoutingReason(ctx, outcome) {
     strategy: ctx.strategy || null,
     comboName: ctx.comboName || null,
     affinityModel: ctx.affinityModel || null,
+    // Fase 4: connection-level session affinity (13b) — which connection
+    // the session was pinned to, identified by a hash of the session id
+    // (the raw session id is never persisted).
+    affinity: ctx.affinityConnectionId
+      ? { connectionId: ctx.affinityConnectionId, sessionHash: ctx.affinitySessionHash || null, pinned: !!ctx.affinityPinned }
+      : null,
     attempts: ctx.attempts || [],
     skipped: ctx.skipped || [],
     outcome: outcome || null,

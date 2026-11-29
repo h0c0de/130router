@@ -180,6 +180,64 @@ export async function getLedgerSummary({ windowMs = null, groupBy = "key" } = {}
   return { groupBy, since, groups: rows, totals };
 }
 
+// Fase 4 (13c): per-model aggregates over a window, for adaptive combo
+// reordering. Two Fase 3 sources, because they see different things:
+//   - routingDecisions attempts: EVERY try of a combo member, success
+//     or failure — this is where a rotting member's failures live.
+//   - requestLedger: completed requests only (a failed member that a
+//     combo fell back from never completes, so it has no ledger row),
+//     but it is the only source with real latencies for p50.
+// Failure rate therefore comes from attempts when a model has any,
+// else from ledger statuses; p50 always comes from the ledger.
+export async function getLedgerStatsByModel(sinceIso) {
+  const db = await getAdapter();
+  const ledgerRows = db.all(
+    `SELECT model, status, latencyMs FROM requestLedger WHERE ts >= ?`,
+    [sinceIso]
+  );
+  const decisionRows = db.all(
+    `SELECT reason FROM routingDecisions WHERE ts >= ?`,
+    [sinceIso]
+  );
+  const byModel = new Map();
+  const agg = (model) => {
+    let a = byModel.get(model);
+    if (!a) { a = { requests: 0, failures: 0, attempts: 0, attemptFailures: 0, latencies: [] }; byModel.set(model, a); }
+    return a;
+  };
+  for (const r of ledgerRows) {
+    if (!r.model) continue;
+    const a = agg(r.model);
+    a.requests += 1;
+    if (r.status && r.status !== "ok") a.failures += 1;
+    if (Number.isFinite(r.latencyMs)) a.latencies.push(r.latencyMs);
+  }
+  for (const r of decisionRows) {
+    let reason = null;
+    try { reason = parseJson(r.reason, null); } catch { reason = null; }
+    for (const att of reason?.attempts || []) {
+      const model = att.model || att.target;
+      if (!model) continue;
+      const a = agg(model);
+      a.attempts += 1;
+      if (att.outcome !== "success") a.attemptFailures += 1;
+    }
+  }
+  for (const a of byModel.values()) {
+    if (a.attempts > 0) {
+      a.requests = a.attempts;
+      a.failures = a.attemptFailures;
+    }
+    a.failRate = a.requests ? a.failures / a.requests : 0;
+    a.latencies.sort((x, y) => x - y);
+    a.p50 = a.latencies.length ? a.latencies[Math.floor((a.latencies.length - 1) / 2)] : null;
+    delete a.latencies;
+    delete a.attempts;
+    delete a.attemptFailures;
+  }
+  return byModel;
+}
+
 export async function getRoutingDecisions({ limit = 50, apiKeyId = null } = {}) {
   const db = await getAdapter();
   const rows = apiKeyId

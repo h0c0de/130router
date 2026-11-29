@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -96,6 +96,12 @@ export const TABLES = {
       name: "TEXT UNIQUE NOT NULL",
       kind: "TEXT",
       models: "TEXT NOT NULL",
+      // Fase 4 (lapisan-130): declared context-window mode for the
+      // combo (min|max|custom) + the custom value. Additive columns,
+      // picked up by syncSchemaFromTables() on boot; existing rows
+      // read as mode "min" (the safe default).
+      contextWindowMode: "TEXT DEFAULT 'min'",
+      contextWindowCustom: "INTEGER",
       createdAt: "TEXT NOT NULL",
       updatedAt: "TEXT NOT NULL",
     },
