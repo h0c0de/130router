@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
-import { deleteApiKey, getApiKeyById, updateApiKey } from "@/lib/localDb";
+import { deleteApiKey, getApiKeyById, updateApiKey, getKeyLimits, updateKeyLimits, resetKeyBudget } from "@/lib/localDb";
 import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
+import { validateKeyLimitsInput } from "@/shared/utils/keyLimits.js";
 
 // GET /api/keys/[id] - Get single key
 export async function GET(request, { params }) {
@@ -10,7 +11,9 @@ export async function GET(request, { params }) {
     if (!key) {
       return NextResponse.json({ error: "Key not found" }, { status: 404 });
     }
-    return NextResponse.json({ key });
+    // Fase 3: per-key quota & rate limits ride along with the key.
+    const limits = await getKeyLimits(id);
+    return NextResponse.json({ key: { ...key, limits } });
   } catch (error) {
     console.log("Error fetching key:", error);
     return NextResponse.json({ error: "Failed to fetch key" }, { status: 500 });
@@ -22,7 +25,7 @@ export async function PUT(request, { params }) {
   try {
     const { id } = await params;
     const body = await request.json();
-    const { isActive, access } = body;
+    const { isActive, access, limits, resetBudget } = body;
 
     const existing = await getApiKeyById(id);
     if (!existing) {
@@ -38,6 +41,18 @@ export async function PUT(request, { params }) {
     }
 
     const updated = await updateApiKey(id, updateData);
+
+    // Fase 3: quota & rate-limit settings (validated; audited by the repo).
+    let updatedLimits = null;
+    if (limits !== undefined) {
+      const checked = validateKeyLimitsInput(limits);
+      if (!checked.ok) return NextResponse.json({ error: checked.error }, { status: 400 });
+      updatedLimits = await updateKeyLimits(id, checked.value);
+    }
+    if (resetBudget === true) {
+      updatedLimits = await resetKeyBudget(id);
+    }
+    if (updatedLimits && updated) updated.limits = updatedLimits;
 
     return NextResponse.json({ key: updated });
   } catch (error) {

@@ -66,6 +66,15 @@ export {
   appendRequestLog, getRecentLogs,
 } from "./repos/usageRepo.js";
 
+// Fase 3: per-caller ledger, routing decisions, per-key limits
+export {
+  recordRequestLedgerAndDecision, recordRejectedDecision,
+  getLedgerSummary, getRoutingDecisions, getKeyUsageSince, resolveKeyIdentity,
+} from "./repos/ledgerRepo.js";
+export {
+  getKeyLimits, updateKeyLimits, resetKeyBudget,
+} from "./repos/keyLimitsRepo.js";
+
 // Request details
 export {
   saveRequestDetail, getRequestDetails, getRequestDetailById, getDistinctProviders,

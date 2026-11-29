@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -120,6 +120,91 @@ export const TABLES = {
       "CREATE INDEX IF NOT EXISTS idx_cal_ts ON config_audit_log(ts DESC)",
       "CREATE INDEX IF NOT EXISTS idx_cal_table ON config_audit_log(table_name)",
     ],
+  },
+  requestLedger: {
+    // Fase 3 (lapisan-130): per-caller ledger — one row per completed
+    // request, written next to usageHistory by usageRepo. apiKeyId /
+    // apiKeyName identify the caller; the key VALUE is never stored here.
+    // cost is NULL whenever no pricing is known for provider+model
+    // (costKnown = 0) — an unknown price is never presented as 0 cost.
+    columns: {
+      id: "INTEGER PRIMARY KEY AUTOINCREMENT",
+      requestId: "TEXT NOT NULL",
+      ts: "TEXT NOT NULL",
+      apiKeyId: "TEXT",
+      apiKeyName: "TEXT",
+      endpoint: "TEXT",
+      requestedModel: "TEXT",
+      provider: "TEXT",
+      model: "TEXT",
+      connectionId: "TEXT",
+      promptTokens: "INTEGER DEFAULT 0",
+      completionTokens: "INTEGER DEFAULT 0",
+      totalTokens: "INTEGER DEFAULT 0",
+      cachedTokens: "INTEGER",
+      cost: "REAL",
+      costKnown: "INTEGER DEFAULT 0",
+      latencyMs: "INTEGER",
+      status: "TEXT",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_rl_ts ON requestLedger(ts DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_rl_key ON requestLedger(apiKeyId, ts DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_rl_provider ON requestLedger(provider)",
+      "CREATE INDEX IF NOT EXISTS idx_rl_model ON requestLedger(model)",
+      "CREATE INDEX IF NOT EXISTS idx_rl_req ON requestLedger(requestId)",
+    ],
+  },
+  routingDecisions: {
+    // Fase 3 (lapisan-130): one row per authenticated request explaining
+    // the route — candidates considered (in try order), the selected
+    // provider/model/connection, and a structured JSON reason (strategy,
+    // per-attempt outcomes, probe-gate skips, affinity). Shares its
+    // requestId with the requestLedger row of the same request.
+    columns: {
+      id: "INTEGER PRIMARY KEY AUTOINCREMENT",
+      requestId: "TEXT NOT NULL",
+      ts: "TEXT NOT NULL",
+      apiKeyId: "TEXT",
+      apiKeyName: "TEXT",
+      requestedModel: "TEXT",
+      comboName: "TEXT",
+      strategy: "TEXT",
+      candidates: "TEXT",
+      selectedProvider: "TEXT",
+      selectedModel: "TEXT",
+      selectedConnectionId: "TEXT",
+      reason: "TEXT",
+      fallbacksTriggered: "INTEGER DEFAULT 0",
+      outcome: "TEXT",
+      cacheHit: "INTEGER",
+      latencyMs: "INTEGER",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_rd2_ts ON routingDecisions(ts DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_rd2_req ON routingDecisions(requestId)",
+      "CREATE INDEX IF NOT EXISTS idx_rd2_key ON routingDecisions(apiKeyId, ts DESC)",
+    ],
+  },
+  apiKeyLimits: {
+    // Fase 3 (lapisan-130): per-key token budgets & rate limits. No row
+    // (or an all-NULL row) = unlimited, which is the inherited behaviour
+    // for every pre-existing key. budgetResetAt moves the start of every
+    // budget window forward (manual budget reset).
+    columns: {
+      apiKeyId: "TEXT PRIMARY KEY",
+      tokenBudget24h: "INTEGER",
+      tokenBudget7d: "INTEGER",
+      tokenBudget30d: "INTEGER",
+      tokenBudgetAllTime: "INTEGER",
+      limitRpm: "INTEGER",
+      limitTpm: "INTEGER",
+      limitRph: "INTEGER",
+      limitRpd: "INTEGER",
+      limitConcurrency: "INTEGER",
+      budgetResetAt: "TEXT",
+      updatedAt: "TEXT NOT NULL",
+    },
   },
   kv: {
     columns: {

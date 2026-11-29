@@ -8,7 +8,7 @@ import {
   isValidApiKey,
 } from "../services/auth.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
-import { getSettings } from "@/lib/localDb";
+import { getSettings, getApiKeyByKey } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
@@ -27,6 +27,19 @@ import { updateProviderCredentials, checkAndRefreshToken } from "../services/tok
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
+import { runWithRoutingContext, newRoutingContext, noteRoutingRequest, noteRoutingAttempt, noteRoutingSelected } from "@/lib/routingContext.js";
+import { checkKeyQuota, acquireConcurrency, releaseConcurrencyByRequest, quotaDeniedResponse } from "../services/quota.js";
+import { recordRejectedDecision } from "@/lib/db/repos/ledgerRepo.js";
+
+// Fase 3: wrap a combo member call so its outcome lands in the routing
+// context as an attempt (the combo layer itself only sees Responses).
+function trackAttempt(fn) {
+  return async (b, m, ...rest) => {
+    const result = await fn(b, m, ...rest);
+    noteRoutingAttempt({ target: m, outcome: result?.ok ? "success" : "error", status: result?.status ?? null });
+    return result;
+  };
+}
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 
 /**
@@ -35,6 +48,25 @@ import { resolveSmartChoice } from "../services/systemoneRouter.js";
  * Format detection and translation handled by translator
  */
 export async function handleChat(request, clientRawRequest = null) {
+  // Fase 3: one routing context per request (ledger + routingDecisions),
+  // and the lifecycle of the key's concurrency slot: released here for
+  // non-streaming outcomes, released at ledger-write time for streams.
+  const routingCtx = newRoutingContext();
+  let response;
+  try {
+    response = await runWithRoutingContext(routingCtx, () => handleChatImpl(request, clientRawRequest, routingCtx));
+  } catch (e) {
+    if (routingCtx.quotaAcquired) releaseConcurrencyByRequest(routingCtx.requestId);
+    throw e;
+  }
+  if (routingCtx.quotaAcquired) {
+    const ct = response?.headers?.get?.("content-type") || "";
+    if (!ct.includes("text/event-stream")) releaseConcurrencyByRequest(routingCtx.requestId);
+  }
+  return response;
+}
+
+async function handleChatImpl(request, clientRawRequest = null, routingCtx = null) {
   let body;
   try {
     body = await request.json();
@@ -57,6 +89,7 @@ export async function handleChat(request, clientRawRequest = null) {
   // The capability travels in the anthropic-beta header, forwarded as-is.
   const { model: modelStr, contextMarker } = stripModelContextMarker(body.model);
   if (contextMarker) body.model = modelStr;
+  if (modelStr) noteRoutingRequest({ requestedModel: modelStr });
 
   const session = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
   const sessionId = session?.sessionId || null;
@@ -99,6 +132,35 @@ export async function handleChat(request, clientRawRequest = null) {
   const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
   if (keyAccessDenied) return keyAccessDenied;
 
+  // Fase 3: per-key quota & rate-limit gate — after authentication and
+  // the access-list check, before bypass, combo expansion and any
+  // credential lookup, so a rejected request never touches a provider.
+  // Keys without configured limits pass exactly as before.
+  if (apiKey && routingCtx) {
+    const keyRecord = await getApiKeyByKey(apiKey).catch(() => null);
+    if (keyRecord) {
+      noteRoutingRequest({ apiKeyId: keyRecord.id, apiKeyName: keyRecord.name || null });
+      const verdict = await checkKeyQuota(keyRecord);
+      if (!verdict.allowed) {
+        await recordRejectedDecision({ apiKeyId: keyRecord.id, apiKeyName: keyRecord.name || null, requestedModel: modelStr, verdict });
+        return quotaDeniedResponse(verdict);
+      }
+      if (verdict.limits?.limitConcurrency != null) {
+        if (!acquireConcurrency(keyRecord.id, routingCtx.requestId, verdict.limits.limitConcurrency)) {
+          const concVerdict = {
+            allowed: false, limit: "limitConcurrency",
+            used: verdict.concurrency ?? null, cap: verdict.limits.limitConcurrency,
+            retryAfterSec: 5,
+            reason: `API key "${keyRecord.name || keyRecord.id}" exceeded limitConcurrency (${verdict.limits.limitConcurrency} in flight)`,
+          };
+          await recordRejectedDecision({ apiKeyId: keyRecord.id, apiKeyName: keyRecord.name || null, requestedModel: modelStr, verdict: concVerdict });
+          return quotaDeniedResponse(concVerdict);
+        }
+        routingCtx.quotaAcquired = true;
+      }
+    }
+  }
+
   // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
   const userAgent = request?.headers?.get("user-agent") || "";
   const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
@@ -121,14 +183,14 @@ export async function handleChat(request, clientRawRequest = null) {
       return handleFusionChat({
         body,
         models: comboModels,
-        handleSingleModel: (b, m, isPanel) => {
+        handleSingleModel: trackAttempt((b, m, isPanel) => {
           let cleanRawReq = clientRawRequest;
           if (isPanel && clientRawRequest) {
             const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
             cleanRawReq = { ...clientRawRequest, body: cleanBody };
           }
           return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
-        },
+        }),
         log,
         comboName: modelStr,
         judgeModel: comboStrategies[modelStr]?.judgeModel,
@@ -143,7 +205,7 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: augmentedModels,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        trackAttempt((b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey)),
         adapterAdded
       ),
       log,
@@ -175,7 +237,7 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: soloAugmented,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        trackAttempt((b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey)),
         adapterAdded
       ),
       log,
@@ -214,14 +276,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         return handleFusionChat({
           body,
           models: comboModels,
-          handleSingleModel: (b, m, isPanel) => {
+          handleSingleModel: trackAttempt((b, m, isPanel) => {
             let cleanRawReq = clientRawRequest;
             if (isPanel && clientRawRequest) {
               const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
               cleanRawReq = { ...clientRawRequest, body: cleanBody };
             }
             return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
-          },
+          }),
           log,
           comboName: modelStr,
           judgeModel: comboStrategies[modelStr]?.judgeModel,
@@ -238,7 +300,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         body,
         models: augmentedModels,
         handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          trackAttempt((b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey)),
           adapterAdded
         ),
         log,
@@ -264,6 +326,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   }
 
   const { provider, model } = modelInfo;
+  noteRoutingRequest({ candidates: [`${provider}/${model}`] });
 
   // Routing shown in the unified "▶" line (client model → provider/model)
 
@@ -357,7 +420,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     });
 
-    if (result.success) return result.response;
+    if (result.success) {
+      noteRoutingSelected({ provider, model, connectionId: credentials.connectionId });
+      noteRoutingAttempt({ target: `${provider}/${model}`, provider, model, connectionId: credentials.connectionId, connectionName: credentials.connectionName, outcome: "success" });
+      return result.response;
+    }
+    noteRoutingAttempt({ target: `${provider}/${model}`, provider, model, connectionId: credentials.connectionId, connectionName: credentials.connectionName, outcome: "error", status: result.status ?? null });
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
@@ -385,6 +453,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       continue;
     }
 
+    noteRoutingSelected({ provider, model, connectionId: credentials.connectionId });
     return result.response;
   }
 }

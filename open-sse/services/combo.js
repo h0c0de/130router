@@ -3,6 +3,7 @@
  */
 
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
+import { noteRoutingCombo } from "@/lib/routingContext.js";
 import { unavailableResponse } from "../utils/error.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
@@ -463,6 +464,10 @@ export async function handleComboChat({
     }
   }
   
+  // Fase 3: record the final candidate order + strategy (+ session
+  // affinity model, when the smart router kept one) for routingDecisions.
+  noteRoutingCombo({ comboName, strategy: comboStrategy, candidates: rotatedModels, affinityModel: activeStickyModel });
+
   let lastError = null;
   let earliestRetryAfter = null;
   let lastStatus = null;
@@ -819,6 +824,7 @@ function collectPanel(calls, { minPanel, stragglerGraceMs, panelHardTimeoutMs })
  */
 export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning }) {
   const panel = Array.isArray(models) ? models.filter(Boolean) : [];
+  noteRoutingCombo({ comboName, strategy: "fusion", candidates: panel });
   if (panel.length === 0) {
     return new Response(
       JSON.stringify({ error: { message: "Fusion combo has no models" } }),

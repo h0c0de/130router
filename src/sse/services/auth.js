@@ -6,6 +6,7 @@ import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import * as log from "../utils/logger.js";
 import { routableProofState, classifyProbeError } from "@/lib/probeEvidence.js";
+import { noteRoutingSkip } from "@/lib/routingContext.js";
 
 // Mutex to prevent race conditions during account selection
 let selectionMutex = Promise.resolve();
@@ -114,9 +115,13 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       const provenPool = availableConnections.filter(c => routableProofState(c) !== "failed");
       if (provenPool.length > 0) {
         const gated = availableConnections.length - provenPool.length;
-        if (gated > 0) log.info("AUTH", `${provider} | routable-proof gate: ${gated} connection(s) with fresh failed evidence skipped`);
+        if (gated > 0) {
+          log.info("AUTH", `${provider} | routable-proof gate: ${gated} connection(s) with fresh failed evidence skipped`);
+          noteRoutingSkip({ reason: "probe-failed-evidence", provider, count: gated });
+        }
         availableConnections = provenPool;
       } else {
+        noteRoutingSkip({ reason: "probe-fail-open", provider, count: availableConnections.length });
         log.warn("AUTH", `${provider} | all ${availableConnections.length} available connection(s) have fresh failed probe evidence — failing open`);
       }
     }

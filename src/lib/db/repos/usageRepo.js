@@ -2,6 +2,8 @@ import { EventEmitter } from "events";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getMeta, setMeta } from "../helpers/metaStore.js";
+import { recordRequestLedgerAndDecision } from "./ledgerRepo.js";
+import { getRoutingContext } from "@/lib/routingContext.js";
 
 function maskApiKey(key) {
   if (!key || typeof key !== "string") return null;
@@ -133,22 +135,29 @@ async function ensureRingInitialized() {
   } catch {}
 }
 
-async function calculateCost(provider, model, tokens) {
-  if (!tokens || !provider || !model) return 0;
+// Fase 3: costKnown distinguishes "priced at 0" (free model with known
+// pricing) from "no pricing known" — the ledger stores NULL cost for the
+// latter instead of presenting an invented 0.
+async function calculateCostDetailed(provider, model, tokens) {
+  if (!tokens || !provider || !model) return { cost: 0, costKnown: false };
   try {
     const { getPricingForModel } = await import("./pricingRepo.js");
     const pricing = await getPricingForModel(provider, model);
-    if (!pricing) return 0;
+    if (!pricing) return { cost: 0, costKnown: false };
 
     // Delegate the actual math to the single source of truth (avoids the two
     // copies drifting apart — see open-sse/providers/pricing.js for the
     // cache-inclusive prompt_tokens convention this assumes).
     const { calculateCostFromTokens } = await import("open-sse/providers/pricing.js");
-    return calculateCostFromTokens(tokens, pricing);
+    return { cost: calculateCostFromTokens(tokens, pricing), costKnown: true };
   } catch (e) {
     console.error("Error calculating cost:", e);
-    return 0;
+    return { cost: 0, costKnown: false };
   }
+}
+
+async function calculateCost(provider, model, tokens) {
+  return (await calculateCostDetailed(provider, model, tokens)).cost;
 }
 
 export function trackPendingRequest(model, provider, connectionId, started, error = false) {
@@ -245,7 +254,8 @@ export async function saveRequestUsage(entry) {
     const db = await getAdapter();
 
     if (!entry.timestamp) entry.timestamp = new Date().toISOString();
-    entry.cost = await calculateCost(entry.provider, entry.model, entry.tokens);
+    const costDetail = await calculateCostDetailed(entry.provider, entry.model, entry.tokens);
+    entry.cost = costDetail.cost;
 
     const tokens = entry.tokens || {};
     const promptTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
@@ -309,6 +319,35 @@ export async function saveRequestUsage(entry) {
     if (inserted) {
       pushToRing(entry);
       scheduleStatsEvent("update", 250);
+
+      // Fase 3: per-caller ledger + routing decision, written only when
+      // the usageHistory row was really inserted so the two reconcile
+      // 1:1. Fail-safe inside the repo — never throws into this path.
+      const cachedTokens = tokens.cached_tokens ?? tokens.cache_read_input_tokens ?? null;
+      await recordRequestLedgerAndDecision({
+        ts: entry.timestamp,
+        apiKeyValue: entry.apiKey || null,
+        endpoint: entry.endpoint || null,
+        requestedModel: entry.model || null,
+        provider: entry.provider || null,
+        model: entry.model || null,
+        connectionId: entry.connectionId || null,
+        promptTokens,
+        completionTokens,
+        cachedTokens,
+        cost: costDetail.cost,
+        costKnown: costDetail.costKnown,
+        latencyMs: entry.latencyMs ?? null,
+        status: entry.status || "ok",
+      });
+      // True completion point: release the key's concurrency slot.
+      try {
+        const ctx = getRoutingContext();
+        if (ctx?.requestId) {
+          const { releaseConcurrencyByRequest } = await import("../../../sse/services/quota.js");
+          releaseConcurrencyByRequest(ctx.requestId);
+        }
+      } catch { /* release is best-effort; stale sweep is the backstop */ }
     }
   } catch (e) {
     console.error("Failed to save usage stats:", e);

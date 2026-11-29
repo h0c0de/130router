@@ -18,4 +18,6 @@ export {
   getMitmAlias, setMitmAliasAll,
   getPricing, getPricingForModel, updatePricing, resetPricing, resetAllPricing,
   exportDb, importDb,
+  getLedgerSummary, getRoutingDecisions, getKeyUsageSince,
+  getKeyLimits, updateKeyLimits, resetKeyBudget,
 } from "@/lib/db/index.js";
