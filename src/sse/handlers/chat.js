@@ -34,6 +34,11 @@ import { checkKeyQuota, acquireConcurrency, releaseConcurrencyByRequest, quotaDe
 import { recordRejectedDecision } from "@/lib/db/repos/ledgerRepo.js";
 import { resolveInjectionStack } from "@/lib/db/repos/promptInjectionsRepo.js";
 import { resolveCompressionConfig } from "@/lib/compressionRuntime.js";
+import { refreshModelCapsFromSettings, applyCapsOverride } from "@/lib/modelCaps.js";
+import { comboContextWindow } from "@/lib/comboContext.js";
+import { getComboByName } from "@/lib/db/repos/combosRepo.js";
+import { bodyHasImages, stripImagesToText } from "@/lib/visionRouting.js";
+import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 
 // Fase 3: wrap a combo member call so its outcome lands in the routing
 // context as an attempt (the combo layer itself only sees Responses).
@@ -192,6 +197,7 @@ async function handleChatImpl(request, clientRawRequest = null, routingCtx = nul
     const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
     const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(comboModels, requiredCapabilities, settings), comboModels);
     const adapterAdded = augmentedModels.filter((m) => !comboModels.includes(m));
+    const visionRoute = await applyVisionRouting(body, augmentedModels, modelStr, settings, comboModels);
 
     if (comboStrategy === "fusion") {
       log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: fusion)`);
@@ -217,8 +223,8 @@ async function handleChatImpl(request, clientRawRequest = null, routingCtx = nul
     const comboCfg = comboStrategies[modelStr] || {};
     log.info("CHAT", `Combo "${modelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
     return handleComboChat({
-      body,
-      models: augmentedModels,
+      body: visionRoute.body,
+      models: visionRoute.models,
       handleSingleModel: withCapacityAdapterStripping(
         trackAttempt((b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey)),
         adapterAdded
@@ -273,6 +279,49 @@ async function handleChatImpl(request, clientRawRequest = null, routingCtx = nul
   return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
 }
 
+// Fase 7 (22): vision routing for combo requests. If the request body
+// carries images and the combo declares a vision pin
+// (settings.comboStrategies[<combo>].visionPin = "provider/model"), the
+// pin is tried first. With no pin and NO member able to see, image
+// parts are rewritten to text markers here — a text-only model never
+// receives a raw image payload. Mixed combos are left alone: chatCore's
+// per-attempt modality strip protects the text-only attempts while the
+// vision members still receive the images. Fail-open throughout.
+async function applyVisionRouting(body, models, comboName, settings, declaredModels) {
+  try {
+    if (!bodyHasImages(body)) return { body, models };
+    const pin = settings?.comboStrategies?.[comboName]?.visionPin;
+    if (typeof pin === "string" && pin.includes("/")) {
+      noteRoutingRequest({ vision: { action: "pin", pin, combo: comboName } });
+      return { body, models: [pin, ...models.filter((m) => m !== pin)] };
+    }
+    // Vision capability is judged on the combo's DECLARED members, not
+    // the capacity-adapter-augmented list: the upstream adapter silently
+    // appends a vision-capable rescue model to image requests, and
+    // judging the augmented list would make this layer (and its
+    // decision record) never fire. With no pin and no declared vision
+    // member, the declared composition governs — images are reduced to
+    // text markers here, for every attempt.
+    const anyVision = (declaredModels || models || []).some((m) => {
+      if (typeof m !== "string") return false;
+      const idx = m.indexOf("/");
+      if (idx <= 0) return false;
+      const provider = m.slice(0, idx);
+      const model = m.slice(idx + 1);
+      const caps = applyCapsOverride(getCapabilitiesForModel(provider, model), provider, model);
+      return caps?.vision === true;
+    });
+    if (!anyVision) {
+      const { body: stripped, replaced } = stripImagesToText(body);
+      if (replaced > 0) {
+        noteRoutingRequest({ vision: { action: "strip", replaced, combo: comboName } });
+        return { body: stripped, models };
+      }
+    }
+  } catch { /* fail-open — vision routing must never break a request */ }
+  return { body, models };
+}
+
 /**
  * Handle single model chat request
  */
@@ -294,6 +343,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       const keyAccess = await getKeyAccessContext(request);
       const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(comboModels, requiredCapabilities, chatSettings), comboModels);
       const adapterAdded = augmentedModels.filter((m) => !comboModels.includes(m));
+      const visionRoute = await applyVisionRouting(body, augmentedModels, modelStr, chatSettings, comboModels);
 
       if (comboStrategy === "fusion") {
         log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: fusion)`);
@@ -321,8 +371,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       const nestedSessionId = nestedSession?.sessionId || null;
       log.info("CHAT", `Combo "${modelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
       return handleComboChat({
-        body,
-        models: augmentedModels,
+        body: visionRoute.body,
+        models: visionRoute.models,
         handleSingleModel: withCapacityAdapterStripping(
           trackAttempt((b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey)),
           adapterAdded
@@ -432,6 +482,26 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     // in via settings.compression130). Applied inside chatCore on the
     // final translated body, after the Fase 5 injection stack.
     const compression130 = resolveCompressionConfig(chatSettings, routingCtxNow?.comboName || null);
+    // Fase 7 (21+23): history capacity budget for this attempt — the
+    // combo's declared effective window (Fase 4 item 13, override-aware
+    // via modelCaps) or, for a direct model, its own context window.
+    // chatCore trims whole tool-call units to this budget as a safety
+    // net; no budget resolvable → no trimming, behavior unchanged.
+    refreshModelCapsFromSettings(chatSettings);
+    let capacity130 = null;
+    try {
+      let budget = null;
+      const comboNameForBudget = routingCtxNow?.comboName || null;
+      if (comboNameForBudget) {
+        const combo = await getComboByName(comboNameForBudget).catch(() => null);
+        if (combo) budget = comboContextWindow(combo).effective;
+      }
+      if (!Number.isFinite(budget)) {
+        const caps = applyCapsOverride(getCapabilitiesForModel(provider, model), provider, model);
+        budget = caps?.contextWindow;
+      }
+      if (Number.isFinite(budget) && budget > 0) capacity130 = { budgetTokens: Math.floor(budget) };
+    } catch { /* fail-open */ }
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
@@ -455,6 +525,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       customPrompt: chatSettings.customPrompt || "",
       promptInjections: injectionStack,
       compression130,
+      capacity130,
       pxpipeEnabled: !!chatSettings.pxpipeEnabled,
       pxpipeMinChars: chatSettings.pxpipeMinChars,
       pxpipeTimeoutMs: chatSettings.pxpipeTimeoutMs,

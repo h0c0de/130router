@@ -48,6 +48,10 @@ export function newRoutingContext(init = {}) {
     // ({engines, tokensBefore, tokensAfter, processMs, cacheHit, ...}),
     // set by chatCore's compression pipeline.
     compression: null,
+    // Fase 7: history capacity adapter outcome (item 21) and vision
+    // routing action (item 22) for this request.
+    capacity: null,
+    vision: null,
     ...init,
   };
 }
@@ -140,6 +144,8 @@ export function buildRoutingReason(ctx, outcome) {
       : null,
     injections: ctx.injections || null,
     compression: ctx.compression || null,
+    capacity: ctx.capacity || null,
+    vision: ctx.vision || null,
     attempts: ctx.attempts || [],
     skipped: ctx.skipped || [],
     outcome: outcome || null,

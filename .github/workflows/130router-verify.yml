@@ -1,0 +1,23 @@
+name: 130router-verify
+
+# Fase 7 (lapisan-130, item 24): the fork's CI gate. Runs the
+# verify-no-undef script (syntax + import resolution + pure-module
+# smoke) on every push to the lapisan-130 branch. The script isolates
+# DATA_DIR to a temp dir and never touches a real database.
+
+on:
+  push:
+    branches: [lapisan-130]
+  pull_request:
+    branches: [lapisan-130]
+
+jobs:
+  verify-no-undef:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: verify-no-undef
+        run: node scripts/verify-no-undef.mjs

@@ -27,6 +27,7 @@ import { injectPonytail } from "../rtk/ponytail.js";
 import { injectCustomPrompt } from "../rtk/customPrompt.js";
 import { applyPromptStack, injectionIdentities } from "@/lib/promptInjection.js";
 import { applyCompressionPipeline, compressionCacheSet } from "@/lib/compressionRuntime.js";
+import { trimBodyHistory } from "@/lib/historyCapacity.js";
 import { noteRoutingRequest } from "@/lib/routingContext.js";
 import { compressMessages, formatRtkLog } from "../rtk/index.js";
 import { compressWithHeadroom, formatHeadroomLog, formatHeadroomSizeLog, isHeadroomPhantomSavings } from "../rtk/headroom.js";
@@ -64,7 +65,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, promptInjections, compression130, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, promptInjections, compression130, capacity130, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -364,6 +365,24 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     if (pxpipeResult.body) translatedBody = pxpipeResult.body;
     if (pxpipeSummary?.applied) xf.push(`PXPIPE:${pxpipeSummary.imageCount}img`);
     try { onPxpipeEvent?.({ provider, model, ...pxpipeSummary }); } catch { /* stats must not break requests */ }
+  }
+
+  // Fase 7 (lapisan-130, item 21): history capacity adapter — trims
+  // whole tool-call units (never orphaning a tool output) when the
+  // final body still exceeds this attempt's context budget. Runs last,
+  // after every saver above, so the budget judges the true outbound
+  // size. Safety-only: under budget → body untouched.
+  if (capacity130?.budgetTokens) {
+    try {
+      const capRes = trimBodyHistory(translatedBody, capacity130.budgetTokens);
+      if (capRes.trimmed) {
+        xf.push(`CAP130:-${capRes.droppedMessages}msg`);
+        log?.debug?.("CAP130", `trimmed ${capRes.droppedUnits} unit(s): ${capRes.before} -> ${capRes.after} tok (budget ${capacity130.budgetTokens})`);
+      }
+      try {
+        noteRoutingRequest({ capacity: { budget: capacity130.budgetTokens, before: capRes.before ?? null, after: capRes.after ?? null, trimmed: !!capRes.trimmed, droppedUnits: capRes.droppedUnits || 0, droppedMessages: capRes.droppedMessages || 0, repaired: capRes.repaired || 0 } });
+      } catch { /* annotation only */ }
+    } catch { /* fail-open — the adapter must never break a request */ }
   }
 
   if (xf.length && log?.line) log.line(reqTag, "⚙", xf.join(" · "));

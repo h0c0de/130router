@@ -13,6 +13,7 @@
 // is unknown report null and are excluded from min/max (never guessed).
 
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
+import { capsOverrideContextWindow } from "./modelCaps.js";
 
 export const CONTEXT_WINDOW_MODES = ["min", "max", "custom"];
 
@@ -28,6 +29,9 @@ export function memberContextLength(member) {
   const idx = member.indexOf("/");
   const provider = member.slice(0, idx);
   const model = member.slice(idx + 1);
+  // Fase 7 (23): an operator capability override wins over the table.
+  const override = capsOverrideContextWindow(provider, model);
+  if (Number.isFinite(override)) return override;
   try {
     const caps = getCapabilitiesForModel(provider, model);
     const cw = caps?.contextWindow;
