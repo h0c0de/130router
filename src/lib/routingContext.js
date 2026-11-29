@@ -44,6 +44,10 @@ export function newRoutingContext(init = {}) {
     // Fase 5: injection stack applied to the final attempt
     // ([{id, name, version, targetType}]), set by chatCore.
     injections: null,
+    // Fase 6: compression/cache measurement for the final attempt
+    // ({engines, tokensBefore, tokensAfter, processMs, cacheHit, ...}),
+    // set by chatCore's compression pipeline.
+    compression: null,
     ...init,
   };
 }
@@ -135,6 +139,7 @@ export function buildRoutingReason(ctx, outcome) {
       ? { connectionId: ctx.affinityConnectionId, sessionHash: ctx.affinitySessionHash || null, pinned: !!ctx.affinityPinned }
       : null,
     injections: ctx.injections || null,
+    compression: ctx.compression || null,
     attempts: ctx.attempts || [],
     skipped: ctx.skipped || [],
     outcome: outcome || null,

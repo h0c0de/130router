@@ -266,3 +266,47 @@ export async function getKeyUsageSince(apiKeyId, sinceIso) {
     oldestTs: row?.oldestTs || null,
   };
 }
+
+// ---------------------------------------------------------------------
+// Fase 6: data for the compression measurement gate. Decision rows with
+// their parsed reason (reason.compression carries the per-request
+// measurement), plus the gate's own decision rows.
+// ---------------------------------------------------------------------
+
+export async function getCompressionDecisionRows(sinceIso, limit = 5000) {
+  const db = await getAdapter();
+  const rows = db.all(
+    `SELECT comboName, latencyMs, reason FROM routingDecisions WHERE ts >= ? ORDER BY id DESC LIMIT ?`,
+    [sinceIso, limit]
+  );
+  return rows.map((r) => {
+    let reason = null;
+    try { reason = parseJson(r.reason, null); } catch { reason = null; }
+    return { comboName: r.comboName || null, latencyMs: r.latencyMs ?? null, reason };
+  });
+}
+
+// A routingDecisions row for a compression-gate action (an engine was
+// auto-disabled for a combo). Same precedent as recordRejectedDecision:
+// a decision that consumed no upstream tokens gets a row of its own so
+// the trail explains why later requests behave differently.
+export async function recordGateDecision({ combo, engine, ts, samples, latencyDeltaPct, meanSavingPct, thresholds }) {
+  try {
+    const db = await getAdapter();
+    db.run(
+      `INSERT INTO routingDecisions(requestId, ts, apiKeyId, apiKeyName, requestedModel,
+         comboName, strategy, candidates, selectedProvider, selectedModel,
+         selectedConnectionId, reason, fallbacksTriggered, outcome, cacheHit, latencyMs, injections)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        randomUUID(), ts || new Date().toISOString(), null, null, null,
+        combo || null, null, stringifyJson([]),
+        null, null, null,
+        stringifyJson({ type: "compression-gate", engine, samples, latencyDeltaPct, meanSavingPct, thresholds }),
+        0, "gate-disabled", null, null, null,
+      ]
+    );
+  } catch (e) {
+    console.error("[ledger] failed to record gate decision:", e.message);
+  }
+}

@@ -26,6 +26,7 @@ import { injectCaveman } from "../rtk/caveman.js";
 import { injectPonytail } from "../rtk/ponytail.js";
 import { injectCustomPrompt } from "../rtk/customPrompt.js";
 import { applyPromptStack, injectionIdentities } from "@/lib/promptInjection.js";
+import { applyCompressionPipeline, compressionCacheSet } from "@/lib/compressionRuntime.js";
 import { noteRoutingRequest } from "@/lib/routingContext.js";
 import { compressMessages, formatRtkLog } from "../rtk/index.js";
 import { compressWithHeadroom, formatHeadroomLog, formatHeadroomSizeLog, isHeadroomPhantomSavings } from "../rtk/headroom.js";
@@ -63,7 +64,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, promptInjections, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, promptInjections, compression130, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -331,6 +332,27 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
   }
 
+  // Fase 6 (lapisan-130): compression & exact-match cache, configured
+  // per combo (default OFF — compression130 is null unless the combo
+  // opted in). Runs on the final translated body AFTER the Fase 5
+  // injection stack, in the locked order rtk → caveman → dedup, with
+  // the cache keyed on the compressed body + injection id@version.
+  // Fail-open: any pipeline error leaves the body untouched.
+  let f6CacheKey = null;
+  let f6CacheHit = null;
+  if (compression130) {
+    try {
+      const pipe = applyCompressionPipeline(translatedBody, compression130, {
+        provider, model,
+        injections: Array.isArray(promptInjections) ? injectionIdentities(promptInjections) : [],
+        isStreaming: stream,
+      });
+      f6CacheKey = pipe.cacheKey;
+      f6CacheHit = pipe.cacheHit;
+      if (f6CacheHit) xf.push("CACHE130:HIT");
+    } catch { /* fail-open — compression must never break a request */ }
+  }
+
   // PXPIPE: image bulky context (Claude-format bodies only), last saver before dispatch
   let pxpipeSummary = null;
   if (pxpipeEnabled) {
@@ -409,7 +431,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // exception: it is decoded by the executor into OpenAI-compatible output.
   let providerResponseFormat = targetFormat;
   try {
-    const result = await executor.execute({
+    const result = f6CacheHit
+      ? { response: new Response(f6CacheHit.bodyText, { status: 200, headers: { "content-type": f6CacheHit.contentType || "application/json" } }), url: "cache://130router-f6", headers: {}, transformedBody: translatedBody }
+      : await executor.execute({
       model,
       body: translatedBody,
       stream,
@@ -426,6 +450,19 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     providerHeaders = result.headers;
     finalBody = result.transformedBody;
     providerResponseFormat = result.responseFormat || targetFormat;
+    // Fase 6: store a fresh non-streaming JSON 200 in the exact-match
+    // cache (best-effort, off the response path — the clone is read
+    // after the original response has been handed to the handlers).
+    if (f6CacheKey && !f6CacheHit && !stream && providerResponse?.status === 200 && typeof providerResponse?.clone === "function") {
+      try {
+        const ct = providerResponse.headers?.get?.("content-type") || "";
+        if (ct.includes("application/json")) {
+          providerResponse.clone().text().then((t) => {
+            if (t) compressionCacheSet(f6CacheKey, { bodyText: t, contentType: ct });
+          }).catch(() => {});
+        }
+      } catch { /* caching is best-effort */ }
+    }
     const renamedToolNames = takeRenamedToolNames(translatedBody);
     if (renamedToolNames?.size) {
       toolNameMap = new Map([...(toolNameMap || []), ...renamedToolNames]);

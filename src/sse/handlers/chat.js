@@ -33,6 +33,7 @@ import { extractClientSessionId, affinityKey, getAffinityPin, setAffinityPin, cl
 import { checkKeyQuota, acquireConcurrency, releaseConcurrencyByRequest, quotaDeniedResponse } from "../services/quota.js";
 import { recordRejectedDecision } from "@/lib/db/repos/ledgerRepo.js";
 import { resolveInjectionStack } from "@/lib/db/repos/promptInjectionsRepo.js";
+import { resolveCompressionConfig } from "@/lib/compressionRuntime.js";
 
 // Fase 3: wrap a combo member call so its outcome lands in the routing
 // context as an attempt (the combo layer itself only sees Responses).
@@ -426,6 +427,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     // Use shared chatCore
     const chatSettings = await getSettings();
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
+    // Fase 6: per-combo compression & cache config (default: everything
+    // OFF — resolveCompressionConfig returns null unless the combo opted
+    // in via settings.compression130). Applied inside chatCore on the
+    // final translated body, after the Fase 5 injection stack.
+    const compression130 = resolveCompressionConfig(chatSettings, routingCtxNow?.comboName || null);
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
@@ -448,6 +454,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       customPromptEnabled: !!chatSettings.customPromptEnabled,
       customPrompt: chatSettings.customPrompt || "",
       promptInjections: injectionStack,
+      compression130,
       pxpipeEnabled: !!chatSettings.pxpipeEnabled,
       pxpipeMinChars: chatSettings.pxpipeMinChars,
       pxpipeTimeoutMs: chatSettings.pxpipeTimeoutMs,
