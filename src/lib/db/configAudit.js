@@ -13,7 +13,7 @@
 import { parseJson, stringifyJson } from "./helpers/jsonCol.js";
 import { redactSecretsInObject, hashRedactedValue } from "./encryption.js";
 
-export const CONFIG_TABLES = ["providerConnections", "combos", "settings", "apiKeys"];
+export const CONFIG_TABLES = ["providerConnections", "combos", "settings", "apiKeys", "promptInjections"];
 
 // Build the redacted, hashable representation of one stored row.
 function redactedRowRepresentation(table, row) {
@@ -32,6 +32,19 @@ function redactedRowRepresentation(table, row) {
     // ever sees a fingerprint of the key, never the key itself.
     const { key, ...cols } = row;
     return { ...cols, key: key ? `sha256:${hashRedactedValue(key).slice(0, 16)}` : key };
+  }
+  if (table === "promptInjections") {
+    // Fase 5: the prompt book records that a rule changed — never the
+    // prompt text itself. Content is represented by a truncated sha256
+    // fingerprint plus its length.
+    const { content, ...cols } = row;
+    return {
+      ...cols,
+      content:
+        typeof content === "string"
+          ? `sha256:${hashRedactedValue(content).slice(0, 16)}:len${content.length}`
+          : content,
+    };
   }
   // combos (and anything else): no credential columns.
   return row;

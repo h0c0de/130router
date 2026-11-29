@@ -32,6 +32,7 @@ import { classifyFailure } from "@/lib/failureClass.js";
 import { extractClientSessionId, affinityKey, getAffinityPin, setAffinityPin, clearAffinityPin, sessionHash } from "@/lib/sessionAffinity.js";
 import { checkKeyQuota, acquireConcurrency, releaseConcurrencyByRequest, quotaDeniedResponse } from "../services/quota.js";
 import { recordRejectedDecision } from "@/lib/db/repos/ledgerRepo.js";
+import { resolveInjectionStack } from "@/lib/db/repos/promptInjectionsRepo.js";
 
 // Fase 3: wrap a combo member call so its outcome lands in the routing
 // context as an attempt (the combo layer itself only sees Responses).
@@ -408,6 +409,20 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     }
 
+    // Fase 5: resolve this attempt's prompt-injection stack (global
+    // → per-key → per-model → per-combo, max 3 layers). Resolved per
+    // attempt, so when a combo fails over to another member the model
+    // target is re-matched; per-key rules therefore follow the caller
+    // across model changes. Applied inside chatCore to the translated
+    // body; an empty stack changes nothing.
+    const injectionStack = await resolveInjectionStack({
+      apiKeyId: routingCtxNow?.apiKeyId || null,
+      comboName: routingCtxNow?.comboName || null,
+      modelStr,
+      provider,
+      model,
+    });
+
     // Use shared chatCore
     const chatSettings = await getSettings();
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
@@ -432,6 +447,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       ponytailLevel: chatSettings.ponytailLevel || "full",
       customPromptEnabled: !!chatSettings.customPromptEnabled,
       customPrompt: chatSettings.customPrompt || "",
+      promptInjections: injectionStack,
       pxpipeEnabled: !!chatSettings.pxpipeEnabled,
       pxpipeMinChars: chatSettings.pxpipeMinChars,
       pxpipeTimeoutMs: chatSettings.pxpipeTimeoutMs,

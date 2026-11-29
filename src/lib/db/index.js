@@ -75,6 +75,13 @@ export {
   getKeyLimits, updateKeyLimits, resetKeyBudget,
 } from "./repos/keyLimitsRepo.js";
 
+// Fase 5: prompt-injection rules (storage, audit, hot-path resolver)
+export {
+  listPromptInjections, getPromptInjectionById, getActiveInjectionForTarget,
+  createPromptInjection, updatePromptInjection, deletePromptInjection,
+  resolveInjectionStack,
+} from "./repos/promptInjectionsRepo.js";
+
 // Request details
 export {
   saveRequestDetail, getRequestDetails, getRequestDetailById, getDistinctProviders,

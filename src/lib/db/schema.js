@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -184,6 +184,10 @@ export const TABLES = {
       fallbacksTriggered: "INTEGER DEFAULT 0",
       outcome: "TEXT",
       cacheHit: "INTEGER",
+      // Fase 5 (lapisan-130): the prompt-injection stack applied to this
+      // request, as JSON [{id, name, version, targetType}] — identities
+      // only, never prompt text. NULL on rows written before Fase 5.
+      injections: "TEXT",
       latencyMs: "INTEGER",
     },
     indexes: [
@@ -211,6 +215,28 @@ export const TABLES = {
       budgetResetAt: "TEXT",
       updatedAt: "TEXT NOT NULL",
     },
+  },
+  promptInjections: {
+    // Fase 5 (lapisan-130): versioned system-prompt injection rules —
+    // the owner's own texts, one active rule per target
+    // (global | apiKey | model | combo). version increments on every
+    // update; routingDecisions cites (id, version) per request.
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      name: "TEXT NOT NULL",
+      targetType: "TEXT NOT NULL",
+      targetId: "TEXT",
+      mode: "TEXT DEFAULT 'prepend'",
+      content: "TEXT NOT NULL",
+      version: "INTEGER DEFAULT 1",
+      isActive: "INTEGER DEFAULT 1",
+      createdAt: "TEXT NOT NULL",
+      updatedAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_pi_target ON promptInjections(targetType, targetId)",
+      "CREATE INDEX IF NOT EXISTS idx_pi_active ON promptInjections(isActive)",
+    ],
   },
   kv: {
     columns: {

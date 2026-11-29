@@ -20,4 +20,7 @@ export {
   exportDb, importDb,
   getLedgerSummary, getRoutingDecisions, getKeyUsageSince,
   getKeyLimits, updateKeyLimits, resetKeyBudget,
+  listPromptInjections, getPromptInjectionById, getActiveInjectionForTarget,
+  createPromptInjection, updatePromptInjection, deletePromptInjection,
+  resolveInjectionStack,
 } from "@/lib/db/index.js";

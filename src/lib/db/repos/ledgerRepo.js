@@ -90,8 +90,8 @@ export async function recordRequestLedgerAndDecision(rec) {
     db.run(
       `INSERT INTO routingDecisions(requestId, ts, apiKeyId, apiKeyName, requestedModel,
          comboName, strategy, candidates, selectedProvider, selectedModel,
-         selectedConnectionId, reason, fallbacksTriggered, outcome, cacheHit, latencyMs)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         selectedConnectionId, reason, fallbacksTriggered, outcome, cacheHit, latencyMs, injections)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         requestId, ts, apiKeyId, apiKeyName,
         ctx?.requestedModel || rec.requestedModel || rec.model || null,
@@ -106,6 +106,7 @@ export async function recordRequestLedgerAndDecision(rec) {
         outcome,
         cacheHitFrom(rec.cachedTokens),
         rec.latencyMs ?? null,
+        stringifyJson(ctx?.injections || []),
       ]
     );
     return requestId;
@@ -123,14 +124,14 @@ export async function recordRejectedDecision({ apiKeyId, apiKeyName, requestedMo
     db.run(
       `INSERT INTO routingDecisions(requestId, ts, apiKeyId, apiKeyName, requestedModel,
          comboName, strategy, candidates, selectedProvider, selectedModel,
-         selectedConnectionId, reason, fallbacksTriggered, outcome, cacheHit, latencyMs)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         selectedConnectionId, reason, fallbacksTriggered, outcome, cacheHit, latencyMs, injections)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         randomUUID(), new Date().toISOString(), apiKeyId || null, apiKeyName || null,
         requestedModel || null, null, null, stringifyJson([]),
         null, null, null,
         stringifyJson({ type: "quota", limit: verdict?.limit || null, used: verdict?.used ?? null, reason: verdict?.reason || "quota exceeded" }),
-        0, "rejected-quota", null, null,
+        0, "rejected-quota", null, null, null,
       ]
     );
   } catch (e) {
@@ -247,6 +248,7 @@ export async function getRoutingDecisions({ limit = 50, apiKeyId = null } = {}) 
     ...r,
     candidates: parseJson(r.candidates, []),
     reason: parseJson(r.reason, null),
+    injections: parseJson(r.injections, []),
   }));
 }
 
